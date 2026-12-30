@@ -50,3 +50,7 @@ Not done yet:
 - Records network attempts only, not commands run or files changed.
 - Sees which host, not what was sent to it.
 - The sandbox closes the network only; the filesystem is not restricted.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
