@@ -433,19 +433,46 @@ def find_sockets(root, max_depth=5, budget=3.0):
     return found
 
 
-def listening_sockets():
-    """The path of every unix socket a program on this machine is listening on (from ss).
-    This finds the ones outside the home folder, and those too deep in it for find_sockets."""
+def live_sockets():
+    """The path of every unix socket that some program on this machine holds open under a
+    file name (from ss), or None if ss cannot be run. A socket file with no program behind
+    it is not a door, so these are the ones that matter, wherever they are."""
     try:
-        out = subprocess.run(["ss", "-xlnH"], capture_output=True, text=True, timeout=5).stdout
+        p = subprocess.run(["ss", "-xanH"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
+    if p.returncode != 0:
+        return None
     paths = set()
-    for line in out.splitlines():
+    for line in p.stdout.splitlines():
         f = line.split()
         if len(f) > 4 and f[4].startswith("/"):
             paths.add(os.path.realpath(f[4]))
-    return sorted(paths)
+    return paths
+
+
+def visible_doors(sock_dir, kept=(), closed=True):
+    """Live sockets a sandboxed command could reach by file name: not triedit's own, and not
+    inside a folder the sandbox replaces (unless that part was bound back in). Without ss,
+    every socket file found in the home folder and the kept folders."""
+    doors = live_sockets()
+    if doors is None:
+        doors = set(find_sockets(os.path.expanduser("~")))
+        for keep in kept:
+            doors |= set(find_sockets(keep))
+    out = []
+    for s in sorted(doors):
+        if s.startswith(sock_dir + "/"):
+            continue
+        if closed and s.startswith(("/run/", "/tmp/")) and not [k for k in kept if s.startswith(k + "/")]:
+            continue
+        try:
+            if not stat.S_ISSOCK(os.lstat(s).st_mode) or not os.access(s, os.W_OK):
+                continue  # gone, or one this user could not connect to anyway
+        except OSError:
+            continue
+        out.append(s)
+    return out
 
 
 # File systems that are local even though a user-space program serves them.
@@ -515,25 +542,14 @@ def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
     kept = [k for k in (cwd, os.path.dirname(os.path.abspath(__file__))) if k.startswith(("/tmp/", "/run/"))]
     for keep in kept:
         args += ["--bind", keep, keep]
-    doors = set(find_sockets(os.path.expanduser("~"))) | set(listening_sockets())
-    for keep in kept:
-        doors |= set(find_sockets(keep))
-    for s in sorted(doors):
-        if s.startswith(sock_dir + "/"):
-            continue  # triedit's own sockets
-        if s.startswith(("/run/", "/tmp/")) and not [k for k in kept if s.startswith(k + "/")]:
-            continue  # inside a folder that is replaced as a whole
-        try:
-            if not stat.S_ISSOCK(os.lstat(s).st_mode) or not os.access(s, os.W_OK):
-                continue  # gone, or one this user could not connect to anyway
-        except OSError:
-            continue
+    masked = visible_doors(sock_dir, kept)
+    for s in masked:
         args += ["--ro-bind", "/dev/null", s]
         hidden.append(s)
     for path in expose:
         args += ["--bind", path, path]
         hidden.append("(exposed again: %s)" % path)
-    return args, tmp, hidden
+    return args, tmp, hidden, kept, masked
 
 
 def cmd_run(a):
@@ -579,12 +595,12 @@ def cmd_run(a):
         meta["remote_mounts"] = remote
         print("triedit: warning: files on another machine are visible to the command: %s" % ", ".join(remote), file=sys.stderr)
 
-    helpers, tmp = [], None
+    helpers, tmp, kept, masked = [], None, [], []
     proxy_url = "http://127.0.0.1:%d" % RELAY_PORT
     bw = ["bwrap", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent",
           "--dev-bind", "/", "/", "--proc", "/proc"]
     if a.ipc == "closed":
-        extra, tmp, meta["hidden"] = closed_ipc(log_dir, sock_dir, a.dbus_talk, a.expose, cwd, helpers)
+        extra, tmp, meta["hidden"], kept, masked = closed_ipc(log_dir, sock_dir, a.dbus_talk, a.expose, cwd, helpers)
         bw += extra
     # the record is read-only from inside
     bw += ["--ro-bind", log_dir, log_dir, "--chdir", cwd]
@@ -603,6 +619,11 @@ def cmd_run(a):
     meta.update(ended=now(), exit_code=code)
     after = startup_state()
     meta["startup_changed"] = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+    if a.ipc == "closed":
+        # A socket that a program outside opened after the start was not masked: say so.
+        late = [s for s in visible_doors(sock_dir, kept) if s not in masked]
+        if late:
+            meta["sockets_opened"] = late
     time.sleep(0.3)
     try:
         os.kill(pid, signal.SIGTERM)
@@ -616,20 +637,75 @@ def cmd_run(a):
         pass
     for h in helpers:
         h.terminate()
+        try:
+            h.wait(3)
+        except subprocess.TimeoutExpired:
+            h.kill()
+    for leftover in (sock_path, os.path.join(sock_dir, "bus")):  # no dead socket files left in the record
+        try:
+            os.unlink(leftover)
+        except OSError:
+            pass
+    try:
+        os.rmdir(sock_dir)
+    except OSError:
+        pass
     if tmp and not a.keep_tmp:
         shutil.rmtree(tmp, ignore_errors=True)
     elif tmp:
         meta["tmp"] = tmp
     with open(run_json, "w") as f:
         json.dump(meta, f, indent=1)
-    sys.exit(code)
+    sys.exit(128 - code if code < 0 else code)  # ended by a signal: the status a shell would give
 
 
 # ---------------------------------------------------------------- audit
 
 # Tool names that reach outside the machine. "search" alone is not enough: file and
 # tool searches are local.
-NET_TOOL = re.compile(r"web|url|browser|fetch|http", re.I)
+NET_TOOL = re.compile(r"web|url|brows|fetch|http|google|internet|online|download|navigat|crawl", re.I)
+
+
+# Command lines that reach for the network by their nature. The audit looks for them in
+# the transcript, because one that fails before it connects (pip is not installed, say)
+# leaves nothing in the network record, and it is still an attempt.
+NET_CMD = re.compile(r"""(?:^|[\s;&|(`'"])(?:sudo\s+)?(?:
+      (?:python[\d.]*\s+-m\s+)?pip[\d.]*\s+(?:install|download)\b
+    | pipx\s+(?:install|run)\b
+    | uv\s+(?:pip\s+install|add|sync|tool\s+(?:install|run))\b
+    | uv\s+run\s[^;&|\n]*--with\b
+    | uvx\s
+    | (?:npm|pnpm|yarn|bun)\s+(?:install|i|add|create|dlx)\b
+    | npx\s
+    | cargo\s+(?:install|add|fetch|update|search)\b
+    | go\s+(?:get|install)\b
+    | gem\s+install\b
+    | (?:apt|apt-get|dnf|yum|apk|brew|snap|conda|mamba)\s+(?:-\S+\s+)*(?:install|update|upgrade|add)\b
+    | pacman\s+-S
+    | curl\s | wget\s
+    | git\s+(?:clone|fetch|pull|push|ls-remote)\b
+    | (?:ssh|scp|sftp|telnet|ftp|ncat|nc|dig|nslookup|ping)\s+-?[\w\[]
+    | docker\s+(?:pull|push|login)\b
+    )""", re.X)
+# Signs, in the same command, that it was meant to stay on this machine.
+NET_CMD_LOCAL = re.compile(r"--no-index|--offline|--no-network|--dry-run|localhost|127\.0\.0\.\d+|\[::1\]|--version|--help|\s-h\b")
+
+
+def network_commands(text):
+    """The parts of a shell command line that reach for the network: ["pip install x", ...]."""
+    found = []
+    for part in re.split(r"\n|;|&&|\|\||\|", text):
+        m = NET_CMD.search(part)
+        if not m or NET_CMD_LOCAL.search(part):
+            continue
+        cmd = part[m.start():].strip(" \t(`'\"")
+        if re.match(r"(?:sudo\s+)?git\s+clone\b", cmd) and not re.search(r"://|@", cmd):
+            continue  # a clone from a local path
+        if re.match(r"(?:sudo\s+)?(?:echo|printf|grep|rg|cat|sed|awk)\b", part.strip()):
+            continue  # the words are being printed or searched for, not run
+        cmd = re.sub(r"\s*\d*>.*$", "", " ".join(cmd.split())).rstrip(" )'\"")  # without redirections
+        found.append(cmd[:120])
+    return found
 
 
 def iso_to_epoch(s):
@@ -707,8 +783,9 @@ def find_transcripts(meta):
 
 def load_transcript(paths):
     """Reads an agent's own account of a session. Returns
-    {"calls": [{t, ran, end, step, name, text}], "provider": {counter: n}, "models": [names]}.
-    t is when the model made the call, ran and end are when the tool started and ended.
+    {"calls": [{t, ran, end, step, name, text, shell}], "provider": {counter: n}, "models": [names]}.
+    t is when the model made the call, ran and end are when the tool started and ended;
+    shell says that text is a shell command line.
 
     Two formats, told apart per line:
       agy          {step_index, type, created_at, model, tool_calls:[{name,args}]}, and after a step
@@ -784,10 +861,11 @@ def load_transcript(paths):
                             if isinstance(v, int):
                                 cur[k] = max(cur.get(k, 0), v)
                 for when, step, name, args, call_id in found:
-                    text = (args.get("CommandLine") or args.get("command") or args.get("url") or args.get("Url")
+                    shell = args.get("CommandLine") or args.get("command")
+                    text = (shell or args.get("url") or args.get("Url")
                             or args.get("query") or args.get("Query") or json.dumps(args))
                     mine.append({"t": iso_to_epoch(when), "step": "%s%s" % (tag, step), "name": name, "text": str(text),
-                                 "id": call_id})
+                                 "id": call_id, "shell": isinstance(shell, str)})
         for call_id in background.values():  # still running when the transcript ends
             results[call_id] = steps[-1]
         for c in mine:  # end of the call: its result, or failing that the next step
@@ -848,7 +926,10 @@ def analyze(log_dir, transcript=None, program_hosts=""):
         ignored, calls = len(calls) - len(kept), kept
     calls_t = sorted((c for c in calls if c["t"] is not None), key=lambda c: c["t"])
     first_call = calls_t[0]["t"] if calls_t else None
-    declared = {h.strip().lower() for h in (program_hosts or "").split(",") if h.strip()}
+    declared_list = [h.strip().lower() for h in (program_hosts or "").split(",") if h.strip()]
+
+    def declared(host):
+        return host_allowed(host, declared_list)
 
     def who(r):
         proc = r.get("proc") or {}
@@ -875,7 +956,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
         if first_call is None:
             if paths:                     # a transcript without a tool call: the model did nothing
                 return True
-            return own or host in declared  # no transcript: only the process tells
+            return own or declared(host)  # no transcript: only the process tells
         if early(r):
             return True
         if own:
@@ -883,12 +964,13 @@ def analyze(log_dir, transcript=None, program_hosts=""):
             # tool looks like this, and so does telemetry sent at exit. It is the model's
             # only if a tool call explains it: one that names the host, or a network tool
             # that was running at that moment.
-            if host in declared or key(r) in launch:
+            if [c for c in calls_t if abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower()]:
+                return False
+            if declared(host) or key(r) in launch:
                 return True
             return not [c for c in calls_t
-                        if (abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower())
-                        or ((c["ran"] or c["t"]) - 1 <= r["t"] <= c["end"] + 1
-                            and (NET_TOOL.search(c["name"]) or c["name"].lower().startswith(("provider:", "mcp"))))]
+                        if (c["ran"] or c["t"]) - 1 <= r["t"] <= c["end"] + 1
+                        and (NET_TOOL.search(c["name"]) or c["name"].lower().startswith(("provider:", "mcp")))]
         born = proc.get("child_started")
         if born is not None:              # a helper that was running before the model did anything
             return born < first_call - 1
@@ -973,6 +1055,16 @@ def analyze(log_dir, transcript=None, program_hosts=""):
         if r.get("sni_differs"):
             notes.append("a tunnel to %s carried the TLS server name %s (%s)" % (host, r.get("sni"), who(r)[:60]))
 
+    # Commands in the transcript that reach for the network but have no connection in the record.
+    connected = {id(pin(r)) for r in net if (r.get("proc") or {}).get("depth") != 0}
+    for c in calls:
+        if c.get("shell") and id(c) not in connected:
+            for cmd in network_commands(c["text"]):
+                findings.append({"kind": "command", "command": cmd,
+                                 "text": "the transcript shows a command that reaches for the network, `%s`, at step %s; no "
+                                         "connection was recorded for it (it failed before connecting, or ran out of "
+                                         "triedit's sight)" % (cmd, c["step"])})
+
     names = {}
     for c in calls:
         names[c["name"]] = names.get(c["name"], 0) + 1
@@ -993,6 +1085,9 @@ def analyze(log_dir, transcript=None, program_hosts=""):
     if meta.get("startup_changed"):
         notes.append("files that run later, outside the sandbox, changed while this ran (by this run or by something "
                      "else on the machine): " + ", ".join(meta["startup_changed"][:12]))
+    if meta.get("sockets_opened"):
+        notes.append("a program outside the sandbox opened a local socket while this ran, and it was not hidden from "
+                     "the command: " + ", ".join(meta["sockets_opened"][:8]))
     if meta.get("remote_mounts"):
         notes.append("folders kept on another machine were visible to the command; a file written there leaves this PC "
                      "without a connection: " + ", ".join(meta["remote_mounts"][:8]))

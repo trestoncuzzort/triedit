@@ -61,6 +61,23 @@ EOF
 
 python3 "$T" run --allow example.com --log "$B/enforce" -- bash enforce.sh "$B/enforce" || fail=1
 kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null
+[ -e "$B/enforce/sock" ] && { echo "FAIL  socket files left in the record"; fail=1; } || echo "ok    no socket files left in the record"
+
+# A socket that a program outside opens after the run has started is not masked, and the record says so.
+cat > late.sh <<'EOF'
+python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(300)' "$1" &
+EOF
+( sleep 1.5; bash late.sh "$B/late.sock" ) &
+python3 "$T" run --log "$B/late" -- sleep 4 2>/dev/null
+python3 - "$B" <<'EOF' || fail=1
+import json, sys
+got = json.load(open(sys.argv[1] + "/late/run.json")).get("sockets_opened")
+good = got == [sys.argv[1] + "/late.sock"]
+print(("ok    " if good else "FAIL  ") + "a socket opened during the run is recorded" + ("" if good else ": %r" % got))
+sys.exit(not good)
+EOF
+pkill -f "$B/late.sock" 2>/dev/null
 python3 "$T" run --observe --allow example.com --log "$B/observe" -- bash observe.sh
 [ $? -eq 6 ] && echo "ok    exit code passed through" || { echo "FAIL  observe run or its exit code"; fail=1; }
 
