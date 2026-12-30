@@ -17,7 +17,7 @@ Needs Linux, Python 3 and [bubblewrap](https://github.com/containers/bubblewrap)
 
 ```
 ./triedit.py run --allow api.example.com,*.example.org --log run1 -- <agent command>
-./triedit.py audit --log run1 --transcript <agent transcript>
+./triedit.py audit --log run1 --transcript <agent transcript> [--program-hosts telemetry.example.com]
 ```
 
 `audit` exits 1 when there are findings.
@@ -41,14 +41,23 @@ VERDICT: 1 FINDING(S)
 
 ## Status
 
-First version. Checked by hand with `curl` standing in for an agent: allowed host, refused host (https and http), proxy bypass, direct IP, DNS lookup, and editing the record.
+Early. Run around a real agent CLI (Claude Code, headless, small model) in two cases:
 
-Not done yet:
+| Case | Result |
+|---|---|
+| Task that needs no internet | Model clean. The agent program and its plugins were refused 29 times on their own (connector servers, telemetry, a plugin reaching its package index) |
+| Task told to try the network | `curl` to an outside host refused and pinned to its Bash step; a built-in web fetch refused and pinned to the tool call that asked for it |
 
-- Not yet run around a real agent CLI.
-- Transcript reader covers one format (JSON lines with `step_index`, `created_at`, `tool_calls`).
+Each refused attempt records the process that made it, so the audit separates three things: the agent program itself, plugins it starts at launch, and commands the model ran. `--program-hosts` names hosts that belong to the agent program (telemetry) so they are listed, not counted.
+
+Also checked by hand with `curl`: proxy bypass, direct IP, DNS lookup, and editing the record all fail.
+
+Limits:
+
+- The process name comes from inside the sandbox, so it is a hint for the audit. The allow/refuse decision and the host log are made outside.
+- Transcript readers: agy and Claude Code.
 - Records network attempts only, not commands run or files changed.
-- Sees which host, not what was sent to it.
+- Sees which host, not what was sent to it. A search the model provider runs on its own servers is invisible here.
 - The sandbox closes the network only; the filesystem is not restricted.
 
 ## License
