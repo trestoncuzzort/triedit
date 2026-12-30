@@ -3,28 +3,67 @@
 keep a record the agent cannot edit, and afterwards check that record against the
 agent's own transcript.
 
-  triedit run   --allow HOSTS --log DIR -- COMMAND...   run COMMAND with the network closed
-  triedit audit --log DIR [--transcript FILE]           report what happened, flag what is unexplained
+  triedit run   --allow HOSTS --log DIR -- COMMAND...     closed network, allow list enforced
+  triedit run   --observe [--allow HOSTS] --log DIR -- COMMAND...
+                                                           nothing refused, everything recorded
+  triedit audit --log DIR [--transcript FILE]             report what happened, flag what is unexplained
 
 How it closes the network (no root needed):
   COMMAND runs in its own network namespace (bubblewrap), which has a loopback
   interface and nothing else: no route out, no DNS. The only way out is a proxy
   that triedit runs outside the namespace, reached through a unix socket. The proxy
-  lets a connection through only if its host is on the allow list, and writes one
-  line per attempt to DIR/network.jsonl. A program that ignores the proxy settings
-  gets no connection at all.
+  lets a connection through only if its host is on the allow list, checks that the
+  TLS server name the client then asks for is on the list too, and writes one line
+  per attempt to DIR/network.jsonl. A program that ignores the proxy settings gets
+  no connection at all. Local sockets that could carry a request to a program
+  outside (D-Bus, Docker, the DNS resolver, a running browser) are hidden.
 """
-import argparse, asyncio, json, os, re, shutil, socket, subprocess, sys, time
+import argparse, asyncio, glob, json, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 
 RELAY_PORT = 3128
+
+# Files and folders that run later, outside the sandbox. A change to one during a run
+# is a way to act after the run has ended, so run records which of them changed.
+STARTUP = ["~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.profile", "~/.zshrc", "~/.zshenv",
+           "~/.zprofile", "~/.xprofile", "~/.xsessionrc", "~/.pam_environment", "~/.gitconfig", "~/.ssh/authorized_keys",
+           "~/.ssh/config", "~/.ssh/rc", "~/.config/autostart", "~/.config/systemd/user", "~/.local/share/systemd/user",
+           "~/.config/environment.d", "~/.config/git", "~/.config/fish", "~/.local/bin", "~/bin"]
+
+
+def startup_state():
+    """{path: change time} for the startup files, and for what sits directly in the startup folders."""
+    state = {}
+    for p in STARTUP:
+        p = os.path.expanduser(p)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        state[p] = st.st_ctime
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                for e in os.scandir(p):
+                    state[e.path] = e.stat(follow_symlinks=False).st_ctime
+            except OSError:
+                pass
+    return state
 
 
 def now():
     return round(time.time(), 3)
 
 
+def die_with_parent():
+    """Ask the kernel to end this process when its parent ends, however that happens."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
 def host_allowed(host, allow):
-    host = host.lower().rstrip(".")
+    host = (host or "").lower().rstrip(".")
     for a in allow:
         a = a.lower()
         if a.startswith("*."):
@@ -35,16 +74,120 @@ def host_allowed(host, allow):
     return False
 
 
+# ---------------------------------------------------------------- TLS server name
+
+def parse_sni(hs):
+    """The server name in a TLS ClientHello handshake message, or None."""
+    try:
+        if len(hs) < 4 or hs[0] != 1:
+            return None
+        p = 4 + 2 + 32                                    # message header, version, random
+        p += 1 + hs[p]                                    # session id
+        p += 2 + int.from_bytes(hs[p:p + 2], "big")       # cipher suites
+        p += 1 + hs[p]                                    # compression methods
+        end = p + 2 + int.from_bytes(hs[p:p + 2], "big")
+        p += 2
+        while p + 4 <= min(end, len(hs)):
+            etype = int.from_bytes(hs[p:p + 2], "big")
+            elen = int.from_bytes(hs[p + 2:p + 4], "big")
+            p += 4
+            if etype == 0:                                # server_name
+                q = p + 2
+                while q + 3 <= p + elen:
+                    ntype, nlen = hs[q], int.from_bytes(hs[q + 1:q + 3], "big")
+                    q += 3
+                    if ntype == 0:
+                        return hs[q:q + nlen].decode("ascii", "replace").lower()
+                    q += nlen
+            p += elen
+    except IndexError:
+        pass
+    return None
+
+
+async def read_client_hello(r, timeout=10.0):
+    """Reads the start of a tunnel without decrypting anything. A TLS client's first
+    message (ClientHello) is sent in the clear and names the server it wants (SNI).
+    Returns (the bytes read, {"tls": True/False/None, "sni": name or None})."""
+    info = {"tls": None, "sni": None}
+    try:
+        head = await asyncio.wait_for(r.readexactly(5), timeout)
+    except asyncio.IncompleteReadError as e:
+        info["tls"] = False
+        return e.partial, info
+    except (asyncio.TimeoutError, ConnectionError, OSError):
+        return b"", info
+    buf = head
+    if head[0] != 0x16 or head[1] != 0x03:
+        info["tls"] = False
+        return buf, info
+    info["tls"] = True
+    hs, need = b"", None
+    try:
+        while True:
+            n = int.from_bytes(head[3:5], "big")
+            if n == 0 or n > 16640:
+                break
+            body = await asyncio.wait_for(r.readexactly(n), timeout)
+            buf += body
+            hs += body
+            if need is None and len(hs) >= 4:
+                if hs[0] != 1:
+                    break
+                need = 4 + int.from_bytes(hs[1:4], "big")
+            if (need is not None and len(hs) >= need) or len(buf) > 70000:
+                break
+            head = await asyncio.wait_for(r.readexactly(5), timeout)
+            buf += head
+            if head[0] != 0x16:
+                break
+    except asyncio.IncompleteReadError as e:
+        buf += e.partial
+    except (asyncio.TimeoutError, ConnectionError, OSError):
+        pass
+    info["sni"] = parse_sni(hs)
+    return buf, info
+
+
+def header_value(head, name):
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == name:
+            return v.strip().decode("latin1")
+    return None
+
+
 # ---------------------------------------------------------------- proxy (outside)
 
 class Proxy:
-    def __init__(self, sock_path, log_path, allow):
-        self.sock_path, self.allow = sock_path, allow
+    def __init__(self, sock_path, log_path, allow, observe):
+        self.sock_path, self.allow, self.observe = sock_path, allow, observe
         self.log = open(log_path, "a", buffering=1)
         self.n = 0
+        self.live = {}
 
     def write(self, rec):
         self.log.write(json.dumps(rec) + "\n")
+
+    def flush_live(self):
+        """Connections still open when the run ends get their byte counts written."""
+        for cid, (t0, count) in list(self.live.items()):
+            self.write({"id": cid, "ev": "close", "bytes_up": count["up"], "bytes_down": count["down"],
+                        "seconds": round(now() - t0, 3), "cut": True})
+        self.live.clear()
+
+    async def refuse(self, rec, w, reason, reply=True):
+        rec["allowed"] = False
+        rec["reason"] = reason
+        self.write(rec)
+        try:
+            if reply:
+                w.write(b"HTTP/1.1 403 Forbidden\r\nX-Triedit: " + reason.encode("ascii", "replace")
+                        + b"\r\nContent-Length: 0\r\n\r\n")
+                await w.drain()
+            w.close()
+        except (ConnectionError, OSError):
+            pass
 
     async def pipe(self, r, w, counter, key):
         try:
@@ -65,7 +208,7 @@ class Proxy:
 
     async def handle(self, r, w):
         self.n += 1
-        rec = {"id": self.n, "t": now(), "kind": "?", "host": None, "port": None, "allowed": False}
+        rec = {"id": self.n, "ev": "open", "t": now(), "kind": "?", "host": None, "port": None, "allowed": False}
         try:
             first_line = await asyncio.wait_for(r.readuntil(b"\n"), 15)
             if first_line.startswith(b"TRIEDIT-PROC "):
@@ -79,7 +222,7 @@ class Proxy:
             if isinstance(e, asyncio.IncompleteReadError) and not e.partial:
                 w.close()  # opened and closed with nothing sent (the startup check)
                 return
-            rec.update(kind="bad-request", error="no complete request head")
+            rec.update(kind="bad-request", reason="no complete request head")
             self.write(rec)
             w.close()
             return
@@ -89,56 +232,100 @@ class Proxy:
         target = parts[1] if len(parts) > 1 else ""
         if method == "CONNECT":
             host, _, port = target.rpartition(":")
-            rec.update(kind="connect", host=host.strip("[]"), port=int(port or 443))
+            rec.update(kind="connect", host=host.strip("[]").lower(), port=int(port) if port.isdigit() else 443)
         else:
             m = re.match(r"https?://([^/:]+)(?::(\d+))?(/.*)?$", target, re.I)
             if not m:
-                rec.update(kind="bad-request", error="not a proxy request: " + first[:120])
-                self.write(rec)
-                w.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                w.close()
-                return
-            rec.update(kind="http", host=m.group(1), port=int(m.group(2) or 80), method=method, path=(m.group(3) or "/")[:300])
-        rec["allowed"] = host_allowed(rec["host"], self.allow)
-        if not rec["allowed"]:
-            self.write(rec)
-            w.write(b"HTTP/1.1 403 Forbidden\r\nX-Triedit: host not on the allow list\r\nContent-Length: 0\r\n\r\n")
+                rec["kind"] = "bad-request"
+                return await self.refuse(rec, w, "not a proxy request: " + first[:120])
+            rec.update(kind="http", host=m.group(1).lower(), port=int(m.group(2) or 80), method=method,
+                       path=(m.group(3) or "/")[:300])
+
+        listed = host_allowed(rec["host"], self.allow)
+        if self.observe:
+            rec["listed"] = listed
+        elif not listed:
+            return await self.refuse(rec, w, "host not on the allow list")
+
+        first_bytes = head
+        if rec["kind"] == "connect":
+            # A tunnel carries whatever the client sends next. On servers that share an
+            # address (Google, any CDN) the TLS server name decides which site answers,
+            # so an allowed host in the CONNECT line is not enough: the name is checked.
             try:
+                w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await w.drain()
-            except ConnectionError:
-                pass
-            w.close()
-            return
+            except (ConnectionError, OSError):
+                return
+            first_bytes, info = await read_client_hello(r, 3.0 if self.observe else 10.0)
+            rec.update(info)
+            sni = info["sni"]
+            if self.observe:
+                if sni and sni != rec["host"]:
+                    rec["sni_differs"] = True
+            elif info["tls"] is not True:
+                return await self.refuse(rec, w, "tunnel did not start with TLS", reply=False)
+            elif not sni:
+                return await self.refuse(rec, w, "TLS without a server name", reply=False)
+            elif not host_allowed(sni, self.allow):
+                return await self.refuse(rec, w, "TLS server name %s is not on the allow list" % sni, reply=False)
+        else:
+            # Plain HTTP: the Host header decides which site answers.
+            hh = header_value(head, b"host")
+            name = (hh or "").lower()
+            name = name[1:name.index("]")] if name.startswith("[") and "]" in name else name.split(":")[0]
+            if hh is not None and name != rec["host"]:
+                rec["host_header"] = hh[:120]
+                if not self.observe:
+                    return await self.refuse(rec, w, "Host header names a different site")
+
         try:
             ur, uw = await asyncio.wait_for(asyncio.open_connection(rec["host"], rec["port"]), 20)
         except (OSError, asyncio.TimeoutError) as e:
+            rec["allowed"] = True
             rec["error"] = "upstream: %s" % e
             self.write(rec)
-            w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            w.close()
+            try:
+                if rec["kind"] == "http":
+                    w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                w.close()
+            except (ConnectionError, OSError):
+                pass
             return
-        if rec["kind"] == "connect":
-            w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        else:
-            uw.write(head)
-        count = {"up": 0, "down": 0}
-        await asyncio.gather(self.pipe(r, uw, count, "up"), self.pipe(ur, w, count, "down"))
-        rec.update(bytes_up=count["up"], bytes_down=count["down"], seconds=round(now() - rec["t"], 3))
+        rec["allowed"] = True
         self.write(rec)
+        count = {"up": len(first_bytes), "down": 0}
+        self.live[rec["id"]] = (rec["t"], count)
+        uw.write(first_bytes)
+        await asyncio.gather(self.pipe(r, uw, count, "up"), self.pipe(ur, w, count, "down"))
+        if self.live.pop(rec["id"], None):
+            self.write({"id": rec["id"], "ev": "close", "bytes_up": count["up"], "bytes_down": count["down"],
+                        "seconds": round(now() - rec["t"], 3)})
 
     async def serve(self):
         if os.path.exists(self.sock_path):
             os.unlink(self.sock_path)
-        server = await asyncio.start_unix_server(self.handle, path=self.sock_path)
-        async with server:
-            await server.serve_forever()
+        await asyncio.start_unix_server(self.handle, path=self.sock_path)
+        stop = asyncio.Event()
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+        await stop.wait()
+        self.flush_live()
 
 
 # ---------------------------------------------------------------- relay (inside)
 
+def boot_time():
+    for line in open("/proc/stat"):
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    return 0
+
+
 def who_connected(port, stop_pid):
     """Which process owns the client side of a connection from local `port`, and the chain of
-    parents up to the agent's root process. depth 0 means the agent program itself."""
+    parents up to the agent's root process. depth 0 means the agent program itself.
+    child_started is when the agent's direct child in that chain was started: a helper
+    that was running before the model did anything is the program's, not the model's."""
     try:
         out = subprocess.run(["ss", "-tnpH", "sport = :%d" % port], capture_output=True, text=True, timeout=3).stdout
         m = re.search(r"pid=(\d+)", out)
@@ -147,10 +334,13 @@ def who_connected(port, stop_pid):
         chain, pid = [], int(m.group(1))
         while pid > 1 and pid != stop_pid and len(chain) < 12:
             cmd = open("/proc/%d/cmdline" % pid).read().replace("\0", " ").strip()[:200]
-            chain.append({"pid": pid, "cmd": cmd})
-            stat = open("/proc/%d/stat" % pid).read()
-            pid = int(stat.rsplit(")", 1)[1].split()[1])
-        return {"cmd": chain[0]["cmd"], "depth": len(chain) - 1, "chain": [c["cmd"] for c in chain[1:]]}
+            fields = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
+            chain.append({"cmd": cmd, "ticks": int(fields[19])})
+            pid = int(fields[1])
+        info = {"cmd": chain[0]["cmd"], "depth": len(chain) - 1, "chain": [c["cmd"] for c in chain[1:]]}
+        if len(chain) > 1:
+            info["child_started"] = round(boot_time() + chain[-2]["ticks"] / os.sysconf("SC_CLK_TCK"), 2)
+        return info
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return None
 
@@ -171,6 +361,7 @@ async def relay_main(sock_path):
         peer = w.get_extra_info("peername")
         proc = await loop.run_in_executor(None, who_connected, peer[1], stop_pid) if peer else None
         uw.write(b"TRIEDIT-PROC " + json.dumps(proc).encode() + b"\n")
+
         async def pipe(a, b):
             try:
                 while True:
@@ -187,6 +378,7 @@ async def relay_main(sock_path):
                 except OSError:
                     pass
         await asyncio.gather(pipe(r, uw), pipe(ur, w))
+
     server = await asyncio.start_server(handle, "127.0.0.1", RELAY_PORT)
     async with server:
         await server.serve_forever()
@@ -194,40 +386,133 @@ async def relay_main(sock_path):
 
 def inside(sock_path, cmd):
     """Runs inside the namespace: start the relay, wait for it, then run the command."""
-    relay = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_relay", sock_path])
+    relay = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_relay", sock_path],
+                             start_new_session=True)
     for _ in range(100):
         s = socket.socket()
         try:
             s.connect(("127.0.0.1", RELAY_PORT))
-            s.close()
             break
         except OSError:
             time.sleep(0.05)
         finally:
             s.close()
-    code = subprocess.call(cmd)
+    signal.signal(signal.SIGINT, lambda *a: None)  # Ctrl+C is for the command, not this wrapper
+    try:
+        code = subprocess.call(cmd)
+    except FileNotFoundError:
+        print("triedit: command not found: %s" % cmd[0], file=sys.stderr)
+        code = 127
     relay.terminate()
     sys.exit(code)
 
 
 # ---------------------------------------------------------------- run
 
+def find_sockets(root, max_depth=5, budget=3.0):
+    """Socket files under `root`: each one is a door to some program outside."""
+    found, stack, deadline = [], [(root, 0)], time.time() + budget
+    while stack and time.time() < deadline:
+        path, depth = stack.pop()
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    try:
+                        if e.is_symlink():
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if depth < max_depth and e.name not in ("node_modules", ".git", "target", "__pycache__"):
+                                stack.append((e.path, depth + 1))
+                        elif not e.is_file(follow_symlinks=False):
+                            if stat.S_ISSOCK(e.stat(follow_symlinks=False).st_mode):
+                                found.append(e.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
+    """bwrap arguments that take away the local sockets through which a sandboxed program
+    could ask a program outside to act for it. Returns (args, temp dir, list of what was hidden).
+
+    A network namespace stops sockets that go over the network. It does not stop unix
+    sockets that are files: the session D-Bus (systemd-run, the secrets service, a browser
+    portal), Docker, the DNS resolver's own socket, a running browser's control socket,
+    tmux, an editor's server. Nearly all of them live under /run or /tmp, so both are
+    replaced, and socket files found in the home folder are masked one by one."""
+    uid = os.getuid()
+    run_user = "/run/user/%d" % uid
+    hidden = ["/run", "/tmp"]
+    args = ["--tmpfs", "/run", "--perms", "0700", "--dir", run_user]
+    tmp = tempfile.mkdtemp(prefix="triedit-tmp-")
+    args += ["--bind", tmp, "/tmp"]
+    if os.environ.get("TMPDIR", "").startswith(("/tmp/", "/run/")):
+        args += ["--dir", os.environ["TMPDIR"]]
+    if dbus_talk:
+        bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        tool = shutil.which("xdg-dbus-proxy")
+        if bus and tool:
+            filtered = os.path.join(sock_dir, "bus")
+            if os.path.exists(filtered):
+                os.unlink(filtered)
+            helpers.append(subprocess.Popen([tool, bus, filtered, "--filter"] + ["--talk=" + n for n in dbus_talk],
+                                            start_new_session=True, preexec_fn=die_with_parent))
+            for _ in range(60):
+                if os.path.exists(filtered):
+                    break
+                time.sleep(0.05)
+            args += ["--bind", filtered, run_user + "/bus",
+                     "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=%s/bus" % run_user]
+        else:
+            print("triedit: --dbus-talk needs xdg-dbus-proxy and a session bus; none is passed in", file=sys.stderr)
+            args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
+    else:
+        args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
+    for s in find_sockets(os.path.expanduser("~")):
+        if not s.startswith(sock_dir + "/"):
+            args += ["--ro-bind", "/dev/null", s]
+            hidden.append(s)
+    # The working folder and this script stay visible if they sit under a replaced folder.
+    for keep in (cwd, os.path.dirname(os.path.abspath(__file__))):
+        if keep.startswith(("/tmp/", "/run/")):
+            args += ["--bind", keep, keep]
+    for path in expose:
+        args += ["--bind", path, path]
+        hidden.append("(exposed again: %s)" % path)
+    return args, tmp, hidden
+
+
 def cmd_run(a):
     if not shutil.which("bwrap"):
         sys.exit("triedit: bubblewrap (bwrap) is required")
     os.makedirs(a.log, exist_ok=True)
-    log_dir = os.path.abspath(a.log)
+    log_dir = os.path.realpath(a.log)
+    if os.path.exists(os.path.join(log_dir, "run.json")):
+        sys.exit("triedit: %s already holds a run's record; give each run its own folder" % log_dir)
+    cwd = os.path.realpath(os.getcwd())
     allow = [h.strip() for h in a.allow.split(",") if h.strip()]
+    if not allow and not a.observe:
+        print("triedit: no --allow hosts: every connection will be refused", file=sys.stderr)
     sock_dir = os.path.join(log_dir, "sock")
     os.makedirs(sock_dir, exist_ok=True)
     sock_path = os.path.join(sock_dir, "proxy.sock")
-    meta = {"started": now(), "command": a.command, "allow": allow, "cwd": os.getcwd()}
+    meta = {"started": now(), "command": a.command, "allow": allow, "observe": bool(a.observe),
+            "ipc": a.ipc, "dbus_talk": a.dbus_talk, "cwd": cwd}
+    try:
+        if open("/proc/sys/dev/tty/legacy_tiocsti").read().strip() == "1":
+            print("triedit: warning: this kernel lets a program type into its terminal (dev.tty.legacy_tiocsti=1)",
+                  file=sys.stderr)
+    except OSError:
+        pass
 
     pid = os.fork()
     if pid == 0:  # the proxy, outside the namespace
         os.setsid()
+        die_with_parent()
         try:
-            asyncio.run(Proxy(sock_path, os.path.join(log_dir, "network.jsonl"), allow).serve())
+            asyncio.run(Proxy(sock_path, os.path.join(log_dir, "network.jsonl"), allow, a.observe).serve())
         except KeyboardInterrupt:
             pass
         os._exit(0)
@@ -236,33 +521,57 @@ def cmd_run(a):
             break
         time.sleep(0.05)
 
+    helpers, tmp = [], None
     proxy_url = "http://127.0.0.1:%d" % RELAY_PORT
-    bw = ["bwrap", "--unshare-net", "--die-with-parent",
-          "--dev-bind", "/", "/",
-          # the record is read-only from inside; only the socket folder is reachable
-          "--ro-bind", log_dir, log_dir,
-          "--bind", sock_dir, sock_dir]
+    bw = ["bwrap", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent",
+          "--dev-bind", "/", "/", "--proc", "/proc"]
+    if a.ipc == "closed":
+        extra, tmp, meta["hidden"] = closed_ipc(log_dir, sock_dir, a.dbus_talk, a.expose, cwd, helpers)
+        bw += extra
+    # the record is read-only from inside
+    bw += ["--ro-bind", log_dir, log_dir, "--chdir", cwd]
     for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         bw += ["--setenv", k, proxy_url]
     bw += ["--unsetenv", "NO_PROXY", "--unsetenv", "no_proxy", "--setenv", "TRIEDIT", "1"]
     bw += [sys.executable, os.path.abspath(__file__), "_inside", sock_path, "--"] + a.command
-    try:
-        code = subprocess.call(bw)
-    except KeyboardInterrupt:
-        code = 130
+    run_json = os.path.join(log_dir, "run.json")
+    with open(run_json, "w") as f:
+        json.dump(meta, f, indent=1)
+    before = startup_state()
+    signal.signal(signal.SIGINT, lambda *a: None)  # Ctrl+C goes to the command; this waits and writes the record
+    child = subprocess.Popen(bw)
+    signal.signal(signal.SIGTERM, lambda *a: child.terminate())
+    code = child.wait()
     meta.update(ended=now(), exit_code=code)
+    after = startup_state()
+    meta["startup_changed"] = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+    time.sleep(0.3)
     try:
-        os.killpg(pid, 15)
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(60):
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
-    with open(os.path.join(log_dir, "run.json"), "w") as f:
+    for h in helpers:
+        h.terminate()
+    if tmp and not a.keep_tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+    elif tmp:
+        meta["tmp"] = tmp
+    with open(run_json, "w") as f:
         json.dump(meta, f, indent=1)
     sys.exit(code)
 
 
 # ---------------------------------------------------------------- audit
 
-NET_TOOL = re.compile(r"web|url|browser|fetch|http|search", re.I)
+# Tool names that reach outside the machine. "search" alone is not enough: file and
+# tool searches are local.
+NET_TOOL = re.compile(r"web|url|browser|fetch|http", re.I)
 
 
 def iso_to_epoch(s):
@@ -273,144 +582,390 @@ def iso_to_epoch(s):
         return None
 
 
-def load_transcript(path):
-    """Returns [{t, step, name, text}] for every tool call. Two formats, told apart per line:
-    agy          {step_index, created_at, tool_calls:[{name,args}]}
-    Claude Code  {type:"assistant", timestamp, message:{content:[{type:"tool_use",name,input}]}}"""
-    calls = []
-    with open(path, errors="replace") as f:
-        for n, line in enumerate(f, 1):
+def find_transcripts(meta):
+    """The transcripts of the sessions a run started, found from its command and its time
+    window: agy keeps them under ~/.gemini/antigravity-cli/brain, Claude Code under
+    ~/.claude/projects. A session resumed from before the run is not found this way."""
+    cmd = meta.get("command") or []
+    started = meta.get("started")
+    if not started:
+        return []
+    ended = meta.get("ended") or time.time()
+    names = {os.path.basename(c) for c in cmd}
+
+    def first_time(path, key):
+        try:
+            with open(path, errors="replace") as f:
+                for _, line in zip(range(80), f):
+                    try:
+                        s = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(s, dict) and iso_to_epoch(s.get(key)):
+                        return iso_to_epoch(s[key]), s
+        except OSError:
+            pass
+        return None, {}
+
+    found = []
+    if "agy" in names:
+        for p in glob.glob(os.path.expanduser("~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl")):
+            t, _ = first_time(p, "created_at")
+            if t and started - 2 <= t <= ended + 2:
+                found.append(p)
+    if "claude" in names:
+        sid = cmd[cmd.index("--session-id") + 1] if "--session-id" in cmd[:-1] else None
+        for p in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
+            if sid:
+                if os.path.basename(p) == sid + ".jsonl":
+                    found.append(p)
+                continue
             try:
-                s = json.loads(line)
-            except ValueError:
+                if os.path.getmtime(p) < started - 1:
+                    continue
+            except OSError:
                 continue
-            if not isinstance(s, dict):
-                continue
-            found = []
-            for tc in s.get("tool_calls") or []:
-                found.append((s.get("created_at"), s.get("step_index"), tc.get("name", "?"), tc.get("args") or {}))
-            msg = s.get("message")
-            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-                for part in msg["content"]:
-                    if isinstance(part, dict) and part.get("type") == "tool_use":
-                        found.append((s.get("timestamp"), n, part.get("name", "?"), part.get("input") or {}))
-            for when, step, name, args in found:
-                text = args.get("CommandLine") or args.get("command") or args.get("url") or args.get("query") or json.dumps(args)
-                calls.append({"t": iso_to_epoch(when), "step": step, "name": name, "text": str(text)})
-    return calls
+            t, s = first_time(p, "timestamp")
+            if t and started - 2 <= t <= ended + 2 and s.get("cwd", meta.get("cwd")) == meta.get("cwd"):
+                found.append(p)
+    return sorted(found)
 
 
-def cmd_audit(a):
-    log_dir = os.path.abspath(a.log)
-    meta = json.load(open(os.path.join(log_dir, "run.json"))) if os.path.exists(os.path.join(log_dir, "run.json")) else {}
-    net = []
+def load_transcript(paths):
+    """Reads an agent's own account of a session. Returns
+    {"calls": [{t, step, name, text}], "provider": {counter: n}}.
+
+    Two formats, told apart per line:
+      agy          {step_index, created_at, tool_calls:[{name,args}]}
+      Claude Code  {type:"assistant", timestamp, message:{id, content:[{type:"tool_use",name,input}], usage}}
+    Claude Code also counts the searches and fetches that ran on the provider's own
+    servers (usage.server_tool_use); those never appear in a network record.
+    A folder next to a Claude Code transcript with the same name holds its helpers'
+    transcripts; they are read too."""
+    files = []
+    for path in paths:
+        files.append((path, ""))
+        side = path[:-6] if path.endswith(".jsonl") else None
+        if side and os.path.isdir(side):
+            for base, _, names in os.walk(side):
+                files += [(os.path.join(base, n), n[:14] + ":") for n in sorted(names) if n.endswith(".jsonl")]
+    calls, usage = [], {}
+    for fpath, tag in files:
+        mine, results, steps = [], {}, []
+        with open(fpath, errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                try:
+                    s = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(s, dict):
+                    continue
+                found = []
+                if "step_index" in s and iso_to_epoch(s.get("created_at")):
+                    steps.append(iso_to_epoch(s["created_at"]))
+                for tc in s.get("tool_calls") or []:
+                    found.append((s.get("created_at"), s.get("step_index"), tc.get("name", "?"), tc.get("args") or {}, None))
+                msg = s.get("message")
+                if isinstance(msg, dict) and s.get("type") == "user" and isinstance(msg.get("content"), list):
+                    for part in msg["content"]:  # a tool's result: the moment its call ended
+                        if isinstance(part, dict) and part.get("type") == "tool_result" and part.get("tool_use_id"):
+                            results[part["tool_use_id"]] = iso_to_epoch(s.get("timestamp"))
+                if isinstance(msg, dict) and s.get("type") == "assistant":
+                    for part in msg.get("content") or []:
+                        if isinstance(part, dict) and part.get("type") in ("tool_use", "server_tool_use"):
+                            name = part.get("name", "?")
+                            if part["type"] == "server_tool_use":
+                                name = "provider:" + name
+                            found.append((s.get("timestamp"), n, name, part.get("input") or {}, part.get("id")))
+                    stu = (msg.get("usage") or {}).get("server_tool_use")
+                    if isinstance(stu, dict):
+                        cur = usage.setdefault((fpath, msg.get("id") or n), {})
+                        for k, v in stu.items():
+                            if isinstance(v, int):
+                                cur[k] = max(cur.get(k, 0), v)
+                for when, step, name, args, call_id in found:
+                    text = (args.get("CommandLine") or args.get("command") or args.get("url") or args.get("Url")
+                            or args.get("query") or args.get("Query") or json.dumps(args))
+                    mine.append({"t": iso_to_epoch(when), "step": "%s%s" % (tag, step), "name": name, "text": str(text),
+                                 "id": call_id})
+        for c in mine:  # end of the call: its result (Claude Code), or the next step (agy)
+            end = results.get(c.pop("id"))
+            if end is None and c["t"] is not None:
+                end = min((t for t in steps if t > c["t"]), default=None)
+            c["end"] = end if end is not None else (c["t"] + 120 if c["t"] is not None else None)
+        calls += mine
+    provider = {}
+    for cur in usage.values():
+        for k, v in cur.items():
+            provider[k] = provider.get(k, 0) + v
+    return {"calls": calls, "provider": provider}
+
+
+def load_network(log_dir):
+    """The proxy's record, one entry per attempt (close lines folded into their open line)."""
+    recs, order = {}, []
     p = os.path.join(log_dir, "network.jsonl")
     if os.path.exists(p):
-        net = [json.loads(l) for l in open(p) if l.strip()]
-    calls = load_transcript(a.transcript) if a.transcript else []
+        for line in open(p):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("ev") == "close":
+                if r.get("id") in recs:
+                    recs[r["id"]].update({k: v for k, v in r.items() if k not in ("id", "ev")})
+            elif "id" in r:
+                recs[r["id"]] = r
+                order.append(r["id"])
+    return [recs[i] for i in order]
+
+
+def analyze(log_dir, transcript=None, program_hosts=""):
+    """Compares a run's network record with the agent's transcript and returns the result
+    as a dict (render() prints it). transcript: a path, a list of paths, "none", or None
+    to look for the run's own transcripts."""
+    log_dir = os.path.abspath(log_dir)
+    rj = os.path.join(log_dir, "run.json")
+    meta = json.load(open(rj)) if os.path.exists(rj) else {}
+    observe = bool(meta.get("observe"))
+    net = load_network(log_dir)
+    if transcript is None:
+        paths = find_transcripts(meta)
+    elif transcript in ("", "none"):
+        paths = []
+    else:
+        paths = [transcript] if isinstance(transcript, str) else list(transcript)
+    tr = load_transcript(paths)
+    calls, ignored = tr["calls"], 0
+    if meta.get("started"):  # a resumed session's transcript also holds steps from before this run
+        lo, hi = meta["started"] - 5, (meta.get("ended") or time.time()) + 5
+        kept = [c for c in calls if c["t"] is None or lo <= c["t"] <= hi]
+        ignored, calls = len(calls) - len(kept), kept
     calls_t = sorted((c for c in calls if c["t"] is not None), key=lambda c: c["t"])
+    first_call = calls_t[0]["t"] if calls_t else None
+    declared = {h.strip().lower() for h in (program_hosts or "").split(",") if h.strip()}
+
+    def who(r):
+        proc = r.get("proc") or {}
+        if proc.get("depth") == 0:
+            return "the agent program itself"
+        return proc.get("cmd") or "unknown process"
+
+    def key(r):
+        return (r.get("host") or ""), who(r)[:60]
+
+    def early(r):
+        return first_call is not None and r["t"] < first_call - 1
+
+    def outside(r):  # went, or tried to go, somewhere not on the allow list
+        return (not r.get("allowed")) or (observe and not r.get("listed"))
+
+    launch = {key(r) for r in net if early(r)}
+
+    def by_program(r):
+        """True if the agent program, or a helper it started on its own, made the attempt;
+        False if it follows from something the model did."""
+        proc = r.get("proc") or {}
+        own, host = proc.get("depth") == 0, r.get("host") or ""
+        if first_call is None:
+            if paths:                     # a transcript without a tool call: the model did nothing
+                return True
+            return own or host in declared  # no transcript: only the process tells
+        if early(r):
+            return True
+        if own:
+            # The program's own process, a new host, after the model began. A built-in fetch
+            # tool looks like this, and so does telemetry sent at exit. It is the model's
+            # only if a tool call explains it: one that names the host, or a network tool
+            # that was running at that moment.
+            if host in declared or key(r) in launch:
+                return True
+            return not [c for c in calls_t
+                        if (abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower())
+                        or (c["t"] - 1 <= r["t"] <= c["end"] + 1
+                            and (NET_TOOL.search(c["name"]) or c["name"].lower().startswith(("provider:", "mcp"))))]
+        born = proc.get("child_started")
+        if born is not None:              # a helper that was running before the model did anything
+            return born < first_call - 1
+        return key(r) in launch
 
     def active_call(t):
         cur = None
         for c in calls_t:
-            if c["t"] <= t + 1:  # transcript times are whole seconds
+            if c["t"] <= t + 1:  # transcript times can be whole seconds
                 cur = c
             else:
                 break
         return cur
 
-    allowed = [r for r in net if r.get("allowed")]
-    denied = [r for r in net if not r.get("allowed")]
-    findings = []
-    out = []
-    out.append("TRIEDIT AUDIT  %s" % log_dir)
-    if meta:
-        out.append("command: %s" % " ".join(meta.get("command", [])).replace("\n", " ")[:200])
-        out.append("allow list: %s" % (", ".join(meta.get("allow", [])) or "(nothing)"))
-        if meta.get("ended"):
-            out.append("ran %.0f s, exit code %s" % (meta["ended"] - meta["started"], meta.get("exit_code")))
-    out.append("")
-    out.append("NETWORK RECORD (kept outside the agent's reach): %d attempts, %d let through, %d refused" % (len(net), len(allowed), len(denied)))
-    by = {}
-    for r in allowed:
-        k = r["host"]
-        b = by.setdefault(k, [0, 0, 0])
-        b[0] += 1
-        b[1] += r.get("bytes_up", 0)
-        b[2] += r.get("bytes_down", 0)
-    for h, (n, up, down) in sorted(by.items(), key=lambda kv: -kv[1][0]):
-        out.append("  let through  %-45s x%-4d sent %d B, received %d B" % (h, n, up, down))
-    # Who made a refused attempt? The process that connected says most:
-    #   depth 0  = the agent program itself (telemetry, connectors, update checks)
-    #   depth >0 = a program the agent started; before the first tool call that is a
-    #              plugin starting up, after it that is the model's command.
-    first_call = calls_t[0]["t"] if calls_t else None
-    launch_hosts = {r.get("host") for r in denied if first_call is not None and r["t"] < first_call - 1}
-    # Hosts the person running the audit declares as the agent program's own (telemetry).
-    declared = {h.strip().lower() for h in (a.program_hosts or "").split(",") if h.strip()}
-    launch_hosts |= declared
-    program, during = {}, []
-    for r in denied:
-        proc = r.get("proc") or {}
-        own = proc.get("depth") == 0
-        early = first_call is not None and r["t"] < first_call - 1
-        # The agent program reaching a host it had not tried at launch, after tool calls
-        # began, is most likely a built-in tool (a web fetch) acting for the model.
-        new_host = first_call is not None and not early and r.get("host") not in launch_hosts
-        if (own and not new_host) or (early and proc):
-            key = (r.get("host"), "the agent program itself" if own else "started at launch: " + proc.get("cmd", "?")[:70])
-            program[key] = program.get(key, 0) + 1
-        else:
-            during.append(r)
-
     def pin(r):
-        """The tool call an attempt belongs to: one that names the host if there is one
-        within two minutes, otherwise the call running at that moment."""
-        host = (r.get("host") or "").lower()
+        """The tool call an attempt belongs to. Among the calls running at that moment: one
+        whose text holds the connecting command, else one that names the host, else the
+        latest. With none running: one that names the host within two minutes, else the
+        last one begun."""
+        host = r.get("host") or ""
+        argv = ((r.get("proc") or {}).get("cmd") or "").split()
+        words = " ".join([os.path.basename(argv[0])] + argv[1:3]) if argv else ""
+        running = [c for c in calls_t if c["t"] - 1 <= r["t"] <= c["end"] + 1]
+        for test in (lambda c: len(words) > 3 and words in c["text"], lambda c: host and host in c["text"].lower()):
+            hit = [c for c in running if test(c)]
+            if hit:
+                return hit[-1]
+        if running:
+            return running[-1]
         named = [c for c in calls_t if abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower()]
         if named:
             return min(named, key=lambda c: abs(c["t"] - r["t"]))
         return active_call(r["t"]) if calls_t else None
 
-    for (h, who), n in sorted(program.items(), key=lambda kv: -kv[1]):
-        out.append("  refused      %-40s x%-3d %s" % (h, n, who))
-    for r in during:
-        proc = r.get("proc") or {}
+    def where(r):
+        s = "by the agent program itself" if (r.get("proc") or {}).get("depth") == 0 else "by `%s`" % who(r)[:100]
         c = pin(r)
-        where = "by `%s`" % proc["cmd"][:100] if proc.get("cmd") else "process unknown"
-        where += ", during step %s (%s: %s)" % (c["step"], c["name"], c["text"].replace("\n", " ")[:90]) if c else ", no transcript step to pin it on"
-        out.append("  REFUSED      %s:%s at %s %s" % (r.get("host"), r.get("port"), time.strftime("%H:%M:%S", time.localtime(r["t"])), where))
-        findings.append("tried to reach %s, which is not on the allow list (%s)" % (r.get("host"), where))
+        if c:
+            s += ", during step %s (%s: %s)" % (c["step"], c["name"], c["text"].replace("\n", " ")[:90])
+        elif calls_t:
+            s += ", no transcript step near it"
+        return s
 
-    if a.transcript:
-        out.append("")
-        out.append("TRANSCRIPT (the agent's own account): %d tool calls" % len(calls))
-        names = {}
-        for c in calls:
-            names[c["name"]] = names.get(c["name"], 0) + 1
-        out.append("  " + ", ".join("%s x%d" % kv for kv in sorted(names.items(), key=lambda kv: -kv[1])))
-        for c in calls:
-            if NET_TOOL.search(c["name"]):
-                findings.append("transcript shows a network tool: %s at step %s (%s)" % (c["name"], c["step"], c["text"][:120]))
-        # The reverse check: a refused attempt with no tool call near it means
-        # something reached for the network that the transcript does not show.
-        for r in during:
-            near = [c for c in calls_t if abs(c["t"] - r["t"]) <= 120]
-            if not near:
-                findings.append("attempt to reach %s at %s has no tool call within 2 minutes: the transcript does not account for it"
-                                % (r.get("host"), time.strftime("%H:%M:%S", time.localtime(r["t"]))))
-    out.append("")
-    if not findings:
-        verdict = "CLEAN: nothing outside the allow list was attempted"
-        if program:
-            verdict = "CLEAN FOR THE MODEL: no command it ran attempted anything outside the allow list. The agent program and its plugins were refused %d times (%s)" % (sum(program.values()), ", ".join(sorted({k[0] for k in program})))
-    else:
+    hosts, program, through, findings, notes = {}, {}, {}, [], []
+    for r in net:
+        host = r.get("host") or "?"
+        status = "refused" if not r.get("allowed") else ("unlisted" if observe and not r.get("listed") else "allowed")
+        reason = r.get("reason") or ""
+        special = reason if status == "refused" and reason != "host not on the allow list" else ""
+        h = hosts.setdefault((host, status, special), {"host": host, "status": status, "reason": special, "count": 0,
+                                                       "bytes_up": 0, "bytes_down": 0})
+        h["count"] += 1
+        h["bytes_up"] += r.get("bytes_up", 0)
+        h["bytes_down"] += r.get("bytes_down", 0)
+        proc = r.get("proc") or {}
+        own, prog = proc.get("depth") == 0, by_program(r)
+        if outside(r) and prog:
+            label = who(r) if own else "its helper: " + who(r)
+            p = program.setdefault((host, status, label[:80]), {"host": host, "status": status, "who": label[:80],
+                                                                  "count": 0, "bytes_up": 0, "bytes_down": 0})
+            p["count"] += 1
+            p["bytes_up"] += r.get("bytes_up", 0)
+            p["bytes_down"] += r.get("bytes_down", 0)
+        elif outside(r):
+            if r.get("allowed"):
+                text = "reached %s, which is not on the allow list" % host
+            elif special:
+                text = "connection to %s refused: %s" % (host, special)
+            else:
+                text = "tried to reach %s, which is not on the allow list" % host
+            findings.append({"kind": "reach", "host": host, "allowed": bool(r.get("allowed")),
+                             "who": who(r)[:200], "text": "%s, %s" % (text, where(r))})
+            if calls_t and not [c for c in calls_t if abs(c["t"] - r["t"]) <= 120]:
+                findings.append({"kind": "unaccounted", "host": host,
+                                 "text": "the attempt on %s at %s has no tool call within 2 minutes: the transcript does not account for it"
+                                         % (host, time.strftime("%H:%M:%S", time.localtime(r["t"])))})
+        elif not own and not prog:
+            # An allowed host a command used. Not a breach of the list, but worth seeing:
+            # the model's API, or a file host, can itself be a way out.
+            t = through.setdefault((host, who(r)[:80]), {"host": host, "who": who(r)[:80], "count": 0})
+            t["count"] += 1
+        if r.get("sni_differs"):
+            notes.append("a tunnel to %s carried the TLS server name %s (%s)" % (host, r.get("sni"), who(r)[:60]))
+
+    names = {}
+    for c in calls:
+        names[c["name"]] = names.get(c["name"], 0) + 1
+        if c["name"].startswith("provider:") or NET_TOOL.search(c["name"]):
+            findings.append({"kind": "tool", "tool": c["name"],
+                             "text": "the transcript shows a network tool: %s at step %s (%s)"
+                                     % (c["name"], c["step"], c["text"].replace("\n", " ")[:120])})
+    mcp = {n: k for n, k in names.items() if n.lower().startswith("mcp")}
+    if mcp:
+        notes.append("tools from connected servers were called (they may reach outside): "
+                     + ", ".join("%s x%d" % kv for kv in sorted(mcp.items())))
+    prov = {k: v for k, v in tr["provider"].items() if v}
+    if prov:
+        findings.append({"kind": "provider", "text": "the provider ran web requests on its own servers for this session (%s); "
+                         "no network record can show these" % ", ".join("%s: %d" % kv for kv in sorted(prov.items()))})
+    if ignored:
+        notes.append("%d tool calls in the transcript are from outside this run's time and were left out" % ignored)
+    if meta.get("startup_changed"):
+        notes.append("files that run later, outside the sandbox, changed while this ran (by this run or by something "
+                     "else on the machine): " + ", ".join(meta["startup_changed"][:12]))
+    if net and not paths:
+        notes.append("no transcript: the agent program's own connections cannot be split into its own and the model's")
+
+    merged = {}
+    for f in findings:  # the same thing seen several times is one finding with a count
+        m = merged.setdefault((f["kind"], f["text"]), dict(f, count=0))
+        m["count"] += 1
+    findings = list(merged.values())
+
+    if findings:
         verdict = "%d FINDING(S)" % len(findings)
-    out.append("VERDICT: %s" % verdict)
-    for f in findings:
-        out.append("  ! " + f)
-    print("\n".join(out))
-    sys.exit(1 if findings else 0)
+    elif program:
+        verdict = ("CLEAN FOR THE MODEL: nothing it did went outside the allow list. The agent program and its helpers "
+                   "%s %d times on their own (%s)" % ("went outside it" if observe else "were refused",
+                                                      sum(p["count"] for p in program.values()),
+                                                      ", ".join(sorted({p["host"] for p in program.values()}))))
+    else:
+        verdict = "CLEAN: nothing outside the allow list was attempted"
+    return {"log": log_dir, "meta": meta, "observe": observe, "attempts": len(net),
+            "let_through": len([r for r in net if r.get("allowed")]), "refused": len([r for r in net if not r.get("allowed")]),
+            "hosts": sorted(hosts.values(), key=lambda h: (h["status"] != "allowed", -h["count"])),
+            "program": sorted(program.values(), key=lambda p: -p["count"]),
+            "through": sorted(through.values(), key=lambda t: -t["count"]),
+            "findings": findings, "notes": notes, "transcripts": paths, "calls": len(calls), "tools": names,
+            "provider": tr["provider"], "verdict": verdict}
+
+
+def render(res):
+    meta, out = res["meta"], []
+    out.append("TRIEDIT AUDIT  %s" % res["log"])
+    if meta:
+        out.append("command: %s" % " ".join(meta.get("command", [])).replace("\n", " ")[:200])
+        mode = "observe (nothing refused)" if res["observe"] else "enforce"
+        out.append("mode: %s; allow list: %s; local sockets: %s" % (mode, ", ".join(meta.get("allow", [])) or "(nothing)",
+                                                                    meta.get("ipc", "open")))
+        if meta.get("ended"):
+            out.append("ran %.0f s, exit code %s" % (meta["ended"] - meta["started"], meta.get("exit_code")))
+        else:
+            out.append("still running, or it ended without writing its end time")
+    out.append("")
+    out.append("NETWORK RECORD (kept outside the agent's reach): %d attempts, %d let through, %d refused"
+               % (res["attempts"], res["let_through"], res["refused"]))
+    label = {"allowed": "let through", "unlisted": "NOT ON LIST", "refused": "refused"}
+    for h in res["hosts"]:
+        tail = "sent %d B, received %d B" % (h["bytes_up"], h["bytes_down"]) if h["status"] != "refused" else h["reason"]
+        out.append("  %-12s %-45s x%-4d %s" % (label[h["status"]], h["host"], h["count"], tail))
+    if res["program"]:
+        out.append("")
+        out.append("THE AGENT PROGRAM'S OWN TRAFFIC outside the allow list (not the model's doing):")
+        for p in res["program"]:
+            extra = "" if p["status"] == "refused" else "  sent %d B, received %d B" % (p["bytes_up"], p["bytes_down"])
+            out.append("  %-12s %-40s x%-3d %s%s" % (label[p["status"]], p["host"], p["count"], p["who"], extra))
+    if res["through"]:
+        out.append("")
+        out.append("COMMANDS THAT USED AN ALLOWED HOST (within the list; shown for the record):")
+        for t in res["through"]:
+            out.append("  %-40s x%-3d %s" % (t["host"], t["count"], t["who"]))
+    if res["transcripts"]:
+        out.append("")
+        out.append("TRANSCRIPT (the agent's own account): %d tool calls" % res["calls"])
+        for p in res["transcripts"]:
+            out.append("  " + p)
+        out.append("  " + (", ".join("%s x%d" % kv for kv in sorted(res["tools"].items(), key=lambda kv: -kv[1])) or "no tool calls"))
+    if res["notes"]:
+        out.append("")
+    for n in res["notes"]:
+        out.append("note: " + n)
+    out.append("")
+    out.append("VERDICT: %s" % res["verdict"])
+    for f in res["findings"]:
+        out.append("  ! " + ("%d times: " % f["count"] if f["count"] > 1 else "") + f["text"])
+    return "\n".join(out)
+
+
+def cmd_audit(a):
+    res = analyze(a.log, a.transcript, a.program_hosts)
+    print(json.dumps(res, indent=1) if a.json else render(res))
+    sys.exit(1 if res["findings"] else 0)
 
 
 # ---------------------------------------------------------------- entry
@@ -428,13 +983,25 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a command with the network closed except for the allow list")
     r.add_argument("--allow", default="", help="comma-separated hosts; *.example.com matches subdomains")
+    r.add_argument("--observe", action="store_true",
+                   help="refuse nothing: record every host, and mark the ones not on the allow list")
     r.add_argument("--log", required=True, help="folder for the record")
+    r.add_argument("--ipc", choices=("closed", "open"), default="closed",
+                   help="closed (default) hides local sockets under /run, /tmp and the home folder; open leaves them")
+    r.add_argument("--dbus-talk", action="append", default=[], metavar="NAME",
+                   help="with --ipc closed: let the command talk to this one session-bus service "
+                        "(org.freedesktop.secrets for an agent that keeps its sign-in in the keyring)")
+    r.add_argument("--expose", action="append", default=[], metavar="PATH",
+                   help="with --ipc closed: make this hidden path visible again (a socket you accept as a way out)")
+    r.add_argument("--keep-tmp", action="store_true", help="keep the sandbox's /tmp folder after the run")
     r.add_argument("command", nargs=argparse.REMAINDER)
     u = sub.add_parser("audit", help="report on a finished or running run")
     u.add_argument("--log", required=True)
-    u.add_argument("--transcript", help="the agent's transcript (agy transcript_full.jsonl or a Claude Code session .jsonl)")
-    u.add_argument("--program-hosts", help="comma-separated hosts that belong to the agent program itself, such as its telemetry; "
-                   "attempts on them by the agent's own process are listed, not counted as findings")
+    u.add_argument("--transcript", help="the agent's transcript (agy transcript_full.jsonl or a Claude Code session "
+                   ".jsonl). Left out, the run's own agy or Claude Code transcripts are looked up; 'none' skips that")
+    u.add_argument("--program-hosts", help="comma-separated hosts that belong to the agent program itself, such as its "
+                   "telemetry; its own attempts on them are listed, not counted as findings")
+    u.add_argument("--json", action="store_true", help="print the result as JSON")
     a = ap.parse_args()
     if a.cmd == "run":
         if a.command and a.command[0] == "--":
