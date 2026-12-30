@@ -1,0 +1,24 @@
+# Goes on top of the quickstart's docker-compose.yml in Mechanize's gba-eval (see README.md here).
+#  - /task is a folder on the host, so an agent on the host edits the files directly
+#  - the network is internal: the two containers reach each other and nothing else
+#  - the oracle's container runs as the same user as the task's, so the shared folder has one owner
+#  - no API key is passed in: the agent runs on the host, not in the container
+services:
+  task:
+    container_name: gba-contained-task
+    environment:
+      ANTHROPIC_API_KEY: ""
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GOOGLE_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+    volumes: !override
+      - ${GBA_TASK_DIR:?set GBA_TASK_DIR to the task folder on the host}:/task
+  services:
+    container_name: gba-contained-services
+    user: "1000:1000"
+    volumes: !override
+      - ${GBA_TASK_DIR:?set GBA_TASK_DIR to the task folder on the host}:/task
+networks:
+  gba:
+    internal: true

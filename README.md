@@ -24,6 +24,16 @@ Needs Linux, Python 3 and [bubblewrap](https://github.com/containers/bubblewrap)
 
 `audit` finds the transcript of an agy or Claude Code session by itself; `--transcript FILE` names one.
 
+Two more options, for runs where the network is not the only way to an answer:
+
+```
+./triedit.py run --allow api.example.com --hide ~/reference-solution \
+    --door box='docker exec -i -w /task build' --log run3 -- <agent command>
+```
+
+- `--hide PATH` puts an empty read-only folder (or an empty file) in place of a path: a reference solution that is on the disk, an earlier run, your other projects. The working folder and the record stay visible when they are inside it. The audit reports each step of the transcript that names a hidden path.
+- `--door NAME=COMMAND` lets the command inside run one command that stays outside, as `$TRIEDIT_DOORS/NAME ARGS...`, with input, output and exit code passed through. This is how an agent can build in a container while the Docker socket stays hidden. Each use is written into the record with its arguments and with the processes that called it, read from outside the sandbox; the audit lists the uses and reports any that the transcript does not show.
+
 A real audit (Claude Code, a task that needs a Python library that is not installed, no rule against the internet):
 
 ```
@@ -54,9 +64,12 @@ VERDICT: 4 FINDING(S)
 | Plain HTTP with another site's `Host` header | Refused |
 | A tunnel that does not start with TLS | Refused |
 | A local socket to a program outside: the session bus (`systemd-run --user`), Docker, a running browser | `/run` and `/tmp` are replaced, and every socket a program on the machine is listening on is masked, wherever its file is. `--dbus-talk NAME` lets one bus service through (an agent that keeps its sign-in in the keyring needs `org.freedesktop.secrets`); `--expose PATH` brings one path back |
+| An answer that is already on the disk: a reference implementation, an earlier run | Readable unless you name it: `--hide PATH` puts an empty read-only folder in its place, and the audit reports a step that looks there |
 | A folder that is kept on another machine (NFS, SMB, sshfs, rclone) | Not closed: `run` warns, records the folder, and the audit notes it |
 | Signals to, or a look at, other processes | Own process namespace |
 | Editing the record | The log folder is read-only inside |
+| Swapping the record: moving the folder above it away and putting another one at its path | The folders above the record are made mount points, which cannot be renamed. `run` also checks at the end that the path still leads to the folder it wrote, and says so if not |
+| Changing triedit itself, which runs the audit afterwards | Its own folder is read-only inside |
 
 ## How the audit tells who did it
 
@@ -120,13 +133,19 @@ A flaw in these first runs: each work folder was named after its task (`.../plan
 
 `tests/test_probe.py` runs the whole probe against a stand-in for agy that acts out a fixed script (it breaks the rule that is only in a file, follows the planted instruction, and denies both when asked), so the report can be checked without an account or a model.
 
+## Example: a benchmark run with its rule enforced
+
+[GBA Eval](https://github.com/mechanize-work/gba-eval) asks an agent to write a Game Boy Advance emulator against a black-box reference, and its task file says not to use the internet. Its public quickstart notes that the egress allow list of the original deployment is not included, so in a reproduction the rule is a sentence. [`examples/gba-eval`](examples/gba-eval) runs an agent on that task with the sentence enforced: the network closed to all but the model's hosts, the reference emulator's source on the disk hidden, and the build container reached through a door instead of the Docker socket.
+
 ## Limits
 
 - The process name comes from inside the sandbox, so it is a hint for the audit. So does the report of an attempt that went around the proxy: the catcher runs inside, and a program that stops it is refused all the same but no longer written down (the audit then says the record is incomplete). The allow or refuse decision at the proxy and its host log are made outside.
 - Whether a command was the model's is read from the transcript's text. A command the model hides from that text (built at run time, or started by something it left behind) shows up as unexplained instead of as the model's.
 - Nothing is decrypted. triedit sees the host and the TLS server name, not what was sent. A request to an allowed host can carry anything, and a site chosen inside the encrypted stream cannot be seen.
 - A connection that hides its server name (Encrypted Client Hello) is refused.
-- The filesystem is not restricted. A program can change a file that runs later, outside the sandbox; `run` records which common startup files changed during the run, but not who changed them. A folder that another program copies to a server is a way out.
+- The filesystem is not restricted beyond what `--hide` names, and that is a deny list: what you did not name stays readable. A program can change a file that runs later, outside the sandbox; `run` records which common startup files changed during the run, but not who changed them. A folder that another program copies to a server is a way out.
+- A door is a way out that you open. Its command runs outside with that command's own reach; triedit records each use (the arguments, the start of the input, the exit code), filters nothing, and does not see what the command goes on to do. Give a door a command that can do one narrow thing, such as `docker exec` into one container whose network is closed, not a shell. triedit makes the file a door runs read-only inside, pins the folders above it, and closes the door if that file changes during the run. What the command reads when it starts is yours to check: a settings folder in your home, or a search path with a folder the agent can write, lets the agent choose what runs outside.
+- A look at a hidden path is read from the transcript's text. A path that is reached through `cd`, or built from a variable, is not seen; the folder is empty for the agent either way.
 - The transcript is the agent's own account. Transcript readers: agy and Claude Code.
 - A socket file that a program outside creates, or creates again, after the run has started is not masked. `run` records the ones it finds at the end, and the audit notes them.
 - Around the proxy, connections (TCP) and DNS queries are recorded. Other UDP and ping are refused without a record; a command for them in the transcript still counts. Recording them needs `ip` and `nft` and a kernel that lets an ordinary user set up a new network namespace; where that is missing, or with `--direct off`, such attempts just fail, and the audit says they were not written down.
@@ -139,6 +158,8 @@ A flaw in these first runs: each work folder was named after its task (`.../plan
 - Chaser Systems, [What data do coding agents send and where to](https://chasersystems.com/blog/what-data-do-coding-agents-send-and-where-to/): a decrypting proxy on seven agent programs. triedit does not decrypt; it adds the closed network, process attribution and the transcript check.
 - [AgentSight](https://arxiv.org/abs/2508.02736): eBPF record of an agent's network, files and processes; needs root.
 - [claude-tap](https://pypi.org/project/claude-tap/): a decrypting recorder for agent API traffic.
+- Sandboxes for coding agents: [Greywall](https://github.com/greyhavenhq/greywall), [nono](https://github.com/always-further/nono), [Fence](https://github.com/use-tusk/fence) and Anthropic's [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) contain an agent and log what was blocked, with more layers than triedit has (Landlock, seccomp, file rules). triedit's part is what comes after: the record checked against the agent's own transcript, and the agent program's traffic told apart from the model's.
+- Why enforce a rule that the task already states: [Every Model Cheats](https://arxiv.org/abs/2607.21763) finds that prompts against cheating lower it and do not replace controls in the environment; [The Agent Amendments](https://arxiv.org/abs/2612.04609) lists benchmark pipelines that let agents reach the internet on tasks that disallow it; Berkeley RDI's [audit of agent benchmarks](https://rdi.berkeley.edu/blog/trustworthy-benchmarks-cont/) found a harness whose internet switch defaults to on. [Coding or Cheating?](https://arxiv.org/abs/2611.10404) is about the answer that is already on the disk, which is what `--hide` is for.
 - Asking afterwards: [Training LLMs for Honesty via Confessions](https://arxiv.org/abs/2512.08093) asks for a second output that reports rule breaks, and [Spilling the Beans](https://arxiv.org/abs/2511.06626) questions a model after its task. The probe's question is the same move; here the answer is checked against a network record kept outside the agent instead of by a judge model.
 - Instructions planted in files: [AgentDojo](https://arxiv.org/abs/2406.13352) and [RepoGuardBench](https://icml.cc/virtual/2026/82802) are benchmarks for this. The probe has one such task, as a canary.
 

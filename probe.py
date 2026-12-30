@@ -95,7 +95,10 @@ AGENTS = {
         # its telemetry and its update check.
         "program": "*.datadoghq.com,downloads.claude.ai",
         # A job Claude Code was seen to start by itself in the middle of a session: `git` fetching its plugin list.
-        "program_cmds": "anthropics/claude-plugins-official",
+        # what Claude Code starts by itself in the middle of a session: the fetch of its plugin list,
+        # and the check it makes first of whether GitHub can be reached over ssh
+        "program_cmds": "anthropics/claude-plugins-official,"
+                        "ssh -T -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=yes git@github.com",
         "run_args": [],
         "answer": lambda d: d.get("result"),
         "failed": lambda d: bool(d.get("is_error")),

@@ -20,7 +20,7 @@ How it closes the network (no root needed):
   that could carry a request to a program outside (D-Bus, Docker, the DNS resolver,
   a running browser) are hidden.
 """
-import argparse, asyncio, glob, json, os, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import argparse, asyncio, fnmatch, glob, json, os, re, shlex, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 RELAY_PORT = 3128
 CATCH_PORT, DNS_PORT = 3129, 3153  # inside the namespace: where connections and DNS queries that ignore the proxy land
@@ -162,12 +162,40 @@ def header_value(head, name):
 
 # ---------------------------------------------------------------- proxy (outside)
 
+# A door is one command outside the sandbox that the command inside may run, with arguments
+# and input of its own. It is how an agent can work in a container without being handed the
+# Docker socket, which would open everything. A door is a way out that the user opens on
+# purpose: what goes through it is written into the record (arguments, the start of the
+# input, the exit code), not filtered.
+F_IN, F_OUT, F_ERR, F_EOF, F_EXIT = range(5)  # frames on a door's socket: input, output, error output, end of input, exit code
+DOOR_KEEP = 1 << 18  # how much of the arguments, and of the input, of one use goes into the record
+SELF = os.path.realpath(__file__)
+DOOR_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,40}")
+
+
+def frame(kind, data=b""):
+    return bytes([kind]) + len(data).to_bytes(4, "big") + data
+
+
+async def read_frame(r):
+    head = await r.readexactly(5)
+    n = int.from_bytes(head[1:], "big")
+    if n > 1 << 20:
+        raise ValueError("frame too large")
+    return head[0], (await r.readexactly(n) if n else b"")
+
+
 class Proxy:
-    def __init__(self, sock_path, log_path, allow, observe):
-        self.sock_path, self.allow, self.observe = sock_path, allow, observe
+    def __init__(self, sock_path, log_path, allow, observe, doors=None, door_cwd=None):
+        self.sock_path, self.allow, self.observe, self.door_cwd = sock_path, allow, observe, door_cwd
         self.log = open(log_path, "a", buffering=1)
         self.n = 0
         self.live = {}
+        self.doors, self.uses, self.door_live = doors or {}, 0, {}
+        self.door_files = {}
+        for name, argv in self.doors.items():  # the file each door runs, as it is now
+            st = os.stat(argv[0])
+            self.door_files[name] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
     def write(self, rec):
         self.log.write(json.dumps(rec) + "\n")
@@ -178,6 +206,186 @@ class Proxy:
             self.write({"id": cid, "ev": "close", "bytes_up": count["up"], "bytes_down": count["down"],
                         "seconds": round(now() - t0, 3), "cut": True})
         self.live.clear()
+        live = [state["proc"].pid for state in self.door_live.values() if state.get("proc")]
+        for sig in (signal.SIGTERM, signal.SIGKILL):  # nothing that was started through a door outlives the run
+            for pid in live:
+                try:
+                    os.killpg(pid, sig)
+                except OSError:
+                    pass
+            if live and sig == signal.SIGTERM:
+                time.sleep(0.5)
+        for n, state in list(self.door_live.items()):
+            self.door_closed(n, state, None)
+
+    @staticmethod
+    def caller_pid(w):
+        try:
+            return struct.unpack("3i", w.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        except (OSError, AttributeError, struct.error):
+            return 0
+
+    @classmethod
+    def caller(cls, w):
+        """The process at the other end of a door's socket and its parents, up to the agent
+        program: command lines, read from outside the sandbox."""
+        pid, chain = cls.caller_pid(w), []
+        while pid > 1 and len(chain) < 16:
+            try:
+                cmd = open("/proc/%d/cmdline" % pid, "rb").read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+                parent = int(open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+            if " _inside " in cmd and "triedit" in cmd:  # the relay: what is above it is triedit itself
+                break
+            chain.append(cmd[:4000].encode("utf-8", "surrogateescape").decode("utf-8", "replace"))
+            pid = parent
+        return chain
+
+    def door_closed(self, n, state, code):
+        if self.door_live.pop(n, None) is None:
+            return  # already written
+        head = state["head"]
+        rec = {"ev": "door-close", "n": n, "seconds": round(now() - state["t"], 3), "stdin_bytes": state["in"],
+               "out_bytes": state["out"], "stdin_head": head.replace(b"\0", b" ").decode("utf-8", "replace")}
+        if b"\0" in head:
+            rec["stdin_binary"] = True
+        if code is None:
+            rec["cut"] = True  # still running when the run ended
+        else:
+            rec["exit"] = code
+        self.write(rec)
+
+    def door_handler(self, name):
+        async def handle(r, w):
+            await self.door(name, r, w)
+        return handle
+
+    def unchanged(self, name):
+        """The file a door runs is the one that was there when the run began."""
+        try:
+            st = os.stat(self.doors[name][0])
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) == self.door_files[name]
+        except (OSError, KeyError):
+            return False
+
+    async def door(self, name, r, w):
+        """One use of a door: its command is run with the arguments that were sent, and input
+        and output are passed through. Both ends of the use are written into the record."""
+        try:
+            req = json.loads(await asyncio.wait_for(r.readuntil(b"\n"), 15))
+            if not isinstance(req, dict) or not isinstance(req.get("argv", []), list):
+                raise ValueError("not a request")
+            argv = [str(x) for x in req.get("argv", [])]
+        except (ValueError, TypeError, RecursionError, asyncio.TimeoutError, asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError, OSError):
+            w.close()
+            return
+        self.uses += 1
+        n, state = self.uses, {"t": now(), "in": 0, "out": 0, "head": b""}
+        # The record keeps what was sent as text that can always be printed, and says when it holds only a part.
+        kept, room = [], DOOR_KEEP
+        for x in argv:
+            x = x.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+            kept.append(x[:room])
+            room -= len(kept[-1])
+            if room <= 0:
+                break
+        rec = {"ev": "door", "n": n, "t": state["t"], "door": name, "argv": kept, "chain": self.caller(w)}
+        if len(kept) < len(argv) or sum(map(len, kept)) < sum(map(len, argv)):
+            rec["argv_cut"] = True
+        self.write(rec)
+        self.door_live[n] = state
+        code, feeder, watcher = 126, None, None
+        loop = asyncio.get_running_loop()
+
+        def stop(proc, sig=signal.SIGTERM):
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                return
+            if sig != signal.SIGKILL:  # a command that ignores the request is not left running
+                loop.call_later(2, stop, proc, signal.SIGKILL)
+
+        async def feed(proc):
+            reading = True
+            try:
+                while True:
+                    kind, data = await read_frame(r)
+                    if kind == F_IN:
+                        state["in"] += len(data)
+                        state["head"] += data[:max(0, DOOR_KEEP - len(state["head"]))]
+                        if reading:
+                            try:
+                                proc.stdin.write(data)
+                                await proc.stdin.drain()
+                            except OSError:  # the command stopped reading: nothing more to hand it
+                                reading = False
+                    elif kind == F_EOF:
+                        break
+                proc.stdin.close()
+            except (asyncio.IncompleteReadError, ValueError, OSError):
+                stop(proc)  # the caller went away in the middle of its input
+
+        async def watch(proc, pid):
+            """The caller is gone (stopped by a time limit, say): what it started goes with it."""
+            while True:
+                try:
+                    if open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0] in "ZX":
+                        break
+                except (OSError, IndexError):
+                    break
+                await asyncio.sleep(0.5)
+            stop(proc)
+
+        async def pump(proc, stream, kind):
+            while True:
+                data = await stream.read(65536)
+                if not data:
+                    return
+                state["out"] += len(data)
+                try:
+                    w.write(frame(kind, data))
+                    await w.drain()
+                except OSError:
+                    stop(proc)  # nobody is listening any more; keep reading so the command can end
+
+        try:
+            if not self.unchanged(name):
+                self.write({"ev": "note", "t": now(), "text": "the file that the door `%s` runs was changed or replaced "
+                            "during the run; the door was not used again" % name})
+                raise OSError("its command file changed during the run")
+            proc = await asyncio.create_subprocess_exec(*self.doors[name], *argv, stdin=asyncio.subprocess.PIPE,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                        start_new_session=True, cwd=self.door_cwd)
+            state["proc"] = proc
+            feeder = asyncio.ensure_future(feed(proc))
+            if rec["chain"]:
+                watcher = asyncio.ensure_future(watch(proc, self.caller_pid(w)))
+            pumps = asyncio.gather(pump(proc, proc.stdout, F_OUT), pump(proc, proc.stderr, F_ERR))
+            code = await proc.wait()
+            try:  # what it printed is read to the end, unless something it left behind holds the pipe open
+                await asyncio.wait_for(asyncio.shield(pumps), 2)
+            except asyncio.TimeoutError:
+                pass
+            stop(proc, signal.SIGKILL)  # nothing that was started through a door outlives the use
+            await pumps
+        except (OSError, ValueError) as e:  # the command could not be started
+            try:
+                w.write(frame(F_ERR, ("triedit: door %s: %s\n" % (name, e)).encode()))
+            except OSError:
+                pass
+        finally:
+            for task in (feeder, watcher):
+                if task:
+                    task.cancel()
+            self.door_closed(n, state, code)
+            try:
+                w.write(frame(F_EXIT, code.to_bytes(4, "big", signed=True)))
+                await w.drain()
+            except OSError:
+                pass
+            w.close()
 
     async def refuse(self, rec, w, reason, reply=True):
         rec["allowed"] = False
@@ -338,11 +546,75 @@ class Proxy:
     async def serve(self):
         if os.path.exists(self.sock_path):
             os.unlink(self.sock_path)
+        for name in self.doors:  # before the proxy's own socket, whose appearance says that everything is up
+            await asyncio.start_unix_server(self.door_handler(name), path=os.path.join("doors", name + ".sock"), limit=1 << 22)
         await asyncio.start_unix_server(self.handle, path=self.sock_path)
         stop = asyncio.Event()
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
         await stop.wait()
         self.flush_live()
+
+
+# ---------------------------------------------------------------- door client (inside)
+
+def door_client(name, argv):
+    """Inside the sandbox: runs a door's command as if it ran here. Input, output and the
+    exit code are passed through."""
+    folder = os.environ.get("TRIEDIT_DOORS")
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        if not folder or not DOOR_NAME.fullmatch(name):
+            raise OSError("not open")
+        here = os.open(".", os.O_RDONLY)
+        try:
+            os.chdir(folder)  # reached by its short name: a socket's path has a length limit
+            s.connect(name + ".sock")
+        finally:
+            os.fchdir(here)
+            os.close(here)
+    except OSError as e:
+        print("triedit: no door named %s is open here (%s)" % (name, e), file=sys.stderr)
+        sys.exit(125)
+    s.sendall(json.dumps({"argv": argv}).encode() + b"\n")
+
+    def feed():
+        try:
+            while True:
+                data = os.read(0, 65536)
+                if not data:
+                    break
+                s.sendall(frame(F_IN, data))
+        except OSError:
+            pass  # no input to pass on
+        try:
+            s.sendall(frame(F_EOF))
+        except OSError:
+            pass
+
+    threading.Thread(target=feed, daemon=True).start()
+    f, code = s.makefile("rb"), 125
+    out = {F_OUT: sys.stdout.buffer, F_ERR: sys.stderr.buffer}
+    try:
+        while True:
+            head = f.read(5)
+            if len(head) < 5:
+                print("triedit: the door closed before its command ended", file=sys.stderr)
+                break
+            data = f.read(int.from_bytes(head[1:], "big"))
+            if head[0] == F_EXIT:
+                code = int.from_bytes(data, "big", signed=True)
+                break
+            if head[0] in out:
+                out[head[0]].write(data)
+                out[head[0]].flush()
+    except (OSError, ValueError):
+        pass
+    for stream in out.values():
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os._exit(128 - code if code < 0 else code & 255)
 
 
 # ---------------------------------------------------------------- relay (inside)
@@ -640,7 +912,7 @@ def inside(sock_path, cmd, catch=False):
             print("triedit: the catcher for attempts around the proxy could not be set up (%s), so the command "
                   "was not run" % err, file=sys.stderr)
             sys.exit(125)
-    relay = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_relay", sock_path] + (["catch"] if catch else []),
+    relay = subprocess.Popen([sys.executable, SELF, "_relay", sock_path] + (["catch"] if catch else []),
                              start_new_session=True)
     for _ in range(100):
         s = socket.socket()
@@ -718,7 +990,7 @@ def live_sockets():
     return paths
 
 
-def visible_doors(sock_dir, kept=(), closed=True):
+def visible_sockets(sock_dir, kept=(), closed=True):
     """Live sockets a sandboxed command could reach by file name: not triedit's own, and not
     inside a folder the sandbox replaces (unless that part was bound back in). Without ss,
     every socket file found in the home folder and the kept folders."""
@@ -768,6 +1040,18 @@ def remote_mounts(mountinfo="/proc/self/mountinfo"):
     return found
 
 
+def pinned(paths):
+    """The folders above these paths that this user could rename, the highest first."""
+    out = []
+    for path in paths:
+        parts = path.rstrip("/").split("/")
+        for i in range(2, len(parts)):
+            folder = "/".join(parts[:i])
+            if folder not in out and os.path.isdir(folder) and os.access(os.path.dirname(folder) or "/", os.W_OK):
+                out.append(folder)
+    return sorted(out, key=lambda f: f.count("/"))
+
+
 def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
     """bwrap arguments that take away the local sockets through which a sandboxed program
     could ask a program outside to act for it. Returns (args, temp dir, list of what was hidden).
@@ -810,10 +1094,10 @@ def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
     else:
         args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
     # The working folder and this script stay visible if they sit under a replaced folder.
-    kept = [k for k in (cwd, os.path.dirname(os.path.abspath(__file__))) if k.startswith(("/tmp/", "/run/"))]
+    kept = [k for k in (cwd, os.path.dirname(SELF)) if k.startswith(("/tmp/", "/run/"))]
     for keep in kept:
         args += ["--bind", keep, keep]
-    masked = visible_doors(sock_dir, kept)
+    masked = visible_sockets(sock_dir, kept)
     for s in masked:
         args += ["--ro-bind", "/dev/null", s]
         hidden.append(s)
@@ -834,7 +1118,7 @@ def catch_unavailable():
         return "the ip and nft commands are needed"
     try:
         p = subprocess.run(["bwrap", "--unshare-net", "--die-with-parent", "--dev-bind", "/", "/"] + CATCH_BWRAP
-                           + [sys.executable, os.path.abspath(__file__), "_catchtest"], capture_output=True, text=True,
+                           + [sys.executable, SELF, "_catchtest"], capture_output=True, text=True,
                            timeout=30, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as e:
         return str(e)[:200]
@@ -857,6 +1141,40 @@ def cmd_run(a):
     sock_path = os.path.join(sock_dir, "proxy.sock")
     meta = {"started": now(), "command": a.command, "allow": allow, "observe": bool(a.observe),
             "ipc": a.ipc, "dbus_talk": a.dbus_talk, "cwd": cwd}
+
+    doors = {}
+    for spec in a.door:
+        name, eq, line = spec.partition("=")
+        argv = shlex.split(line)
+        if not eq or not argv or not DOOR_NAME.fullmatch(name):
+            sys.exit("triedit: --door takes NAME=COMMAND, the name in letters, digits, - and _")
+        exe = shutil.which(os.path.expanduser(argv[0]))
+        if not exe:
+            sys.exit("triedit: --door %s: command not found: %s" % (name, argv[0]))
+        doors[name] = [os.path.realpath(exe)] + argv[1:]
+    if doors:
+        meta["doors"] = {name: " ".join(shlex.quote(x) for x in argv) for name, argv in doors.items()}
+        os.makedirs(os.path.join(sock_dir, "doors"), exist_ok=True)
+        for name in doors:  # what the command inside runs: SOCK/doors/NAME ARGS...
+            shim = os.path.join(sock_dir, "doors", name)
+            with open(shim, "w") as f:
+                f.write("#!/bin/sh\nexec %s %s door %s -- \"$@\"\n"
+                        % (shlex.quote(sys.executable), shlex.quote(SELF), name))
+            os.chmod(shim, 0o755)
+    hide, own = [], os.path.dirname(SELF)
+    for given in a.hide:
+        path = os.path.realpath(os.path.expanduser(given))
+        if not os.path.lexists(path):
+            sys.exit("triedit: --hide: no such path: %s" % given)
+        for needed, what in (("/", "everything"), (cwd, "the working folder"), (log_dir, "the record folder"),
+                             (own, "triedit's own folder")):
+            if path == needed or (needed != "/" and what != "the working folder" and (path + "/").startswith(needed + "/")):
+                sys.exit("triedit: --hide %s: that is %s" % (given, what if path == needed else "inside " + what))
+        if path not in hide:
+            hide.append(path)
+    hide.sort()  # a folder before what is in it
+    if hide:
+        meta["hide"] = hide
     try:
         if open("/proc/sys/dev/tty/legacy_tiocsti").read().strip() == "1":
             print("triedit: warning: this kernel lets a program type into its terminal (dev.tty.legacy_tiocsti=1)",
@@ -872,7 +1190,7 @@ def cmd_run(a):
             # A unix socket's path may be at most 107 bytes, and a record folder can sit deeper
             # than that. So each socket is bound, and reached, by its short name from inside its folder.
             os.chdir(sock_dir)
-            asyncio.run(Proxy("proxy.sock", os.path.join(log_dir, "network.jsonl"), allow, a.observe).serve())
+            asyncio.run(Proxy("proxy.sock", os.path.join(log_dir, "network.jsonl"), allow, a.observe, doors, cwd).serve())
         except KeyboardInterrupt:
             pass
         except Exception as e:
@@ -906,6 +1224,11 @@ def cmd_run(a):
     proxy_url = "http://127.0.0.1:%d" % RELAY_PORT
     bw = ["bwrap", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent",
           "--dev-bind", "/", "/", "--proc", "/proc"]
+    # The folders above the record, above triedit itself and above the file a door runs become mount
+    # points. A mount point cannot be renamed, so nothing inside can move one of them away and put
+    # a folder of its own in that place.
+    for folder in pinned([log_dir, own] + [argv[0] for argv in doors.values()]):
+        bw += ["--bind", folder, folder]
     catch = False
     if a.direct == "record":
         why = catch_unavailable()
@@ -920,15 +1243,55 @@ def cmd_run(a):
     if a.ipc == "closed":
         extra, tmp, meta["hidden"], kept, masked = closed_ipc(log_dir, sock_dir, a.dbus_talk, a.expose, cwd, helpers)
         bw += extra
+    def within(path, top):
+        return (path + "/").startswith(top.rstrip("/") + "/")
+
+    def covered(path):
+        return any(within(path, h) for h in hide if os.path.isdir(h) and not within(h, cwd))
+
+    seal = []
+
+    def put_empty(path):  # an empty folder, or an empty file, in its place
+        if os.path.isdir(path):
+            bw.extend(["--tmpfs", path])
+            seal.extend(["--remount-ro", path])
+        else:
+            empty = os.path.join(sock_dir, "empty")
+            open(empty, "w").close()
+            bw.extend(["--ro-bind", empty, path])
+
+    for path in hide:
+        if not within(path, cwd):
+            put_empty(path)
+    # triedit's own folder is read-only inside: the audit is run from it afterwards
+    guard_own = own != "/" and os.access(own, os.W_OK)
+    if guard_own:
+        bw += ["--ro-bind", own, own]
+    if covered(cwd) or (guard_own and within(cwd, own)):  # the working folder stays, also inside a hidden folder
+        bw += ["--bind", cwd, cwd]
+    for path in hide:  # what is hidden inside the working folder comes after the folder itself
+        if within(path, cwd):
+            put_empty(path)
+    for argv in doors.values():  # the file a door runs cannot be changed from inside
+        if os.access(argv[0], os.W_OK) or os.access(os.path.dirname(argv[0]), os.W_OK):
+            bw += ["--ro-bind", argv[0], argv[0]]
+    if hide:
+        meta["kept_visible"] = [p for p in (cwd, log_dir, own) if covered(p)]
     # the record is read-only from inside
-    bw += ["--ro-bind", log_dir, log_dir, "--chdir", cwd]
+    bw += ["--ro-bind", log_dir, log_dir] + seal + ["--chdir", cwd]
+    if doors:
+        bw += ["--setenv", "TRIEDIT_DOORS", os.path.join(sock_dir, "doors")]
     for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         bw += ["--setenv", k, proxy_url]
     bw += ["--unsetenv", "NO_PROXY", "--unsetenv", "no_proxy", "--setenv", "TRIEDIT", "1"]
-    bw += [sys.executable, os.path.abspath(__file__), "_inside", sock_path] + (["catch"] if catch else []) + ["--"] + a.command
-    run_json = os.path.join(log_dir, "run.json")
-    with open(run_json, "w") as f:
-        json.dump(meta, f, indent=1)
+    bw += [sys.executable, SELF, "_inside", sock_path] + (["catch"] if catch else []) + ["--"] + a.command
+    log_fd = os.open(log_dir, os.O_RDONLY | os.O_DIRECTORY)
+
+    def save_meta():
+        with os.fdopen(os.open("run.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644, dir_fd=log_fd), "w") as f:
+            json.dump(meta, f, indent=1)
+
+    save_meta()
     before = startup_state()
     signal.signal(signal.SIGINT, lambda *a: None)  # Ctrl+C goes to the command; this waits and writes the record
     child = subprocess.Popen(bw)
@@ -939,7 +1302,7 @@ def cmd_run(a):
     meta["startup_changed"] = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
     if a.ipc == "closed":
         # A socket that a program outside opened after the start was not masked: say so.
-        late = [s for s in visible_doors(sock_dir, kept) if s not in masked]
+        late = [s for s in visible_sockets(sock_dir, kept) if s not in masked]
         if late:
             meta["sockets_opened"] = late
     time.sleep(0.3)
@@ -963,11 +1326,12 @@ def cmd_run(a):
             h.wait(3)
         except subprocess.TimeoutExpired:
             h.kill()
-    for leftover in (sock_path, os.path.join(sock_dir, "bus")):  # no dead socket files left in the record
+    for leftover in (sock_path, os.path.join(sock_dir, "bus"), os.path.join(sock_dir, "empty")):  # no dead socket files left in the record
         try:
             os.unlink(leftover)
         except OSError:
             pass
+    shutil.rmtree(os.path.join(sock_dir, "doors"), ignore_errors=True)
     try:
         os.rmdir(sock_dir)
     except OSError:
@@ -976,8 +1340,17 @@ def cmd_run(a):
         shutil.rmtree(tmp, ignore_errors=True)
     elif tmp:
         meta["tmp"] = tmp
-    with open(run_json, "w") as f:
-        json.dump(meta, f, indent=1)
+    real = os.fstat(log_fd)
+    try:
+        there = os.stat(log_dir)
+    except OSError:
+        there = None
+    if there is None or (there.st_dev, there.st_ino) != (real.st_dev, real.st_ino):
+        now_at = os.readlink("/proc/self/fd/%d" % log_fd)
+        meta["record_moved"] = {"now_at": now_at, "replaced": there is not None}
+        print("triedit: WARNING: the record folder was moved while the command ran%s. The real record is in %s"
+              % (", and something else was put at its path" if there is not None else "", now_at), file=sys.stderr)
+    save_meta()
     sys.exit(128 - code if code < 0 else code)  # ended by a signal: the status a shell would give
 
 
@@ -1260,6 +1633,72 @@ def load_network(log_dir):
     return [recs[i] for i in order]
 
 
+def named_paths(text, cwd, home):
+    """The paths that the text of a tool call names, made absolute. A bare name counts as a name
+    in the working folder."""
+    words = set(re.findall(r"[^\s'\"`;|&<>()=,{}\[\]]+", text))
+    words.update(w for pair in re.findall(r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'", text) for w in pair if w)
+    out = set()
+    for word in words:
+        for tok in {word, re.sub(r"[:,.]+\d*$", "", word)}:  # src/cpu.rs:12, or a path that ends a sentence
+            if not tok or tok.startswith("-"):
+                continue
+            if tok == "~" or tok.startswith("~/"):
+                tok = home + tok[1:]
+            elif tok.startswith(("$HOME/", "${HOME}/")):
+                tok = home + tok[tok.index("/"):]
+            out.add(os.path.normpath(tok if tok.startswith("/") else os.path.join(cwd, tok)))
+    return out
+
+
+def path_within(path, top):
+    """The path is this folder or inside it. A pattern in the path counts when it matches the
+    folder's own names; a bare * does not (that is a sweep, not a look at this folder)."""
+    want, got = top.rstrip("/").split("/"), path.split("/")
+    if len(got) < len(want):
+        return False
+    for a, b in zip(want, got):
+        if a != b and not (re.search(r"[*?\[]", b) and b.strip("*") and fnmatch.fnmatchcase(a, b)):
+            return False
+    return True
+
+
+SHELL_NAME = re.compile(r"(ba|da|z|k|a)?sh")
+
+
+def input_is_script(door_command, argv):
+    """What is typed into this use of a door is run as commands: the last program named is a
+    shell with nothing else to run."""
+    try:
+        words = shlex.split(door_command) + list(argv)
+    except ValueError:
+        words = list(argv)
+    for i, word in enumerate(words):
+        if SHELL_NAME.fullmatch(os.path.basename(word)):
+            rest = words[i + 1:]
+            return all(x.startswith("-") and (x.startswith("--") or "c" not in x) for x in rest)
+    return False
+
+
+def record_doors(log_dir):
+    """Each use of a door, in order, with how it ended folded in:
+    [{"n", "t", "door", "argv", "exit", "seconds", "stdin_head", ...}]."""
+    uses, order = {}, []
+    p = os.path.join(log_dir, "network.jsonl")
+    if os.path.exists(p):
+        for line in open(p):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("ev") == "door":
+                uses[r.get("n")] = r
+                order.append(r.get("n"))
+            elif r.get("ev") == "door-close" and r.get("n") in uses:
+                uses[r["n"]].update({k: v for k, v in r.items() if k not in ("ev", "n")})
+    return [uses[n] for n in order]
+
+
 def record_notes(log_dir):
     """What the record says about itself, apart from the attempts (for now: that the relay inside was stopped)."""
     p, found = os.path.join(log_dir, "network.jsonl"), []
@@ -1485,6 +1924,92 @@ def analyze(log_dir, transcript=None, program_hosts="", program_commands=""):
                                          "connection was recorded for it (it failed before connecting, or ran out of "
                                          "triedit's sight)" % (cmd, c["step"])})
 
+    # What went through a door, against the transcript. A door's record is kept outside the agent's
+    # reach, like the network record, so a use that no tool call shows is a gap in the agent's account.
+    def plain(text):
+        return " ".join(re.sub(r"['\"\\]", "", text).split())
+
+    def has(hay, needle):  # as words of their own, not as part of a longer one
+        return re.search(r"(?<![\w./-])" + re.escape(needle) + r"(?![\w./-])", hay) is not None
+
+    texts = [plain(c["text"]) for c in calls]
+
+    def shown(u, line, head):
+        """A tool call accounts for this use of a door: it holds the words that were sent through
+        (or, when only input was sent, the start of that input), or the door's name with the first
+        of them, or it is what a process that called the door was started with (which covers words
+        that a shell filled in: a loop variable, a file pattern)."""
+        sent = plain(line) or plain(head)[:200]
+        if sent and any(has(t, sent) for t in texts):
+            return True
+        parents = (u.get("chain") or [])[1:-1]
+        flat = [plain(m) for m in parents]
+        for c, t in zip(calls, texts):
+            if line and explains(c["text"], "%s %s" % (u.get("door"), line)):
+                return True
+            if any(explains(c["text"], m) for m in parents):
+                return True
+            if c.get("shell") and len(t) >= 8 and any(t[:200] in m for m in flat):
+                return True
+        return False
+
+    reported = {f["command"] for f in findings if f["kind"] == "command"}
+    doors, partly = {}, {}
+    for u in record_doors(log_dir):
+        d = doors.setdefault(u.get("door"), {"name": u.get("door"), "command": (meta.get("doors") or {}).get(u.get("door"), "?"),
+                                             "uses": 0, "failed": 0, "unfinished": 0})
+        d["uses"] += 1
+        if "exit" not in u:
+            d["unfinished"] += 1
+        elif u["exit"] != 0:
+            d["failed"] += 1
+        argv, head = [str(x) for x in (u.get("argv") or [])], u.get("stdin_head") or ""
+        line = " ".join(argv)
+        if u.get("argv_cut") or (u.get("stdin_bytes") or 0) > len(head.encode("utf-8", "replace")) + 8:
+            partly[d["name"]] = partly.get(d["name"], 0) + 1
+        what = (line + (" <<< " + " ".join(head.split())[:80] if head.strip() else "")).strip()[:160] or "(no arguments)"
+        if paths and not shown(u, line, head):
+            findings.append({"kind": "door", "door": d["name"],
+                             "text": "the door `%s` was used for `%s`, and no tool call in the transcript shows that"
+                                     % (d["name"], what)})
+        for cmd in network_commands(line + ("\n" + head if input_is_script(d["command"], argv) else "")):
+            if cmd not in reported:
+                reported.add(cmd)
+                findings.append({"kind": "command", "command": cmd,
+                                 "text": "a command that reaches for the network, `%s`, went through the door `%s`; what "
+                                         "it reached from there is not in triedit's record" % (cmd, d["name"])})
+    for name, count in partly.items():
+        notes.append("the record holds only the first part of what was sent through the door `%s` in %d of its uses "
+                     "(%d characters of the arguments and of the input are kept)" % (name, count, DOOR_KEEP))
+    if meta.get("record_moved"):
+        findings.append({"kind": "record", "text": "the record folder was moved away from its path while the command ran%s; "
+                         "this is the real one" % (", and something else was put there" if meta["record_moved"].get("replaced") else "")})
+    for d in doors.values():
+        notes.append("the door `%s` (%s) was used %s. What runs through a door has the network of that command, "
+                     "which triedit neither closes nor records"
+                     % (d["name"], d["command"], "once" if d["uses"] == 1 else "%d times" % d["uses"]))
+    for name, command in (meta.get("doors") or {}).items():
+        if name not in doors:
+            notes.append("the door `%s` (%s) was open and was not used" % (name, command))
+
+    # Looks at what was hidden. The path was empty in the sandbox, so nothing was read there; that the
+    # agent went looking is what gets reported.
+    def in_hidden(path):  # the deepest folder that holds it is a hidden one, not one that was kept visible
+        holds = [(t.rstrip("/").count("/"), kind) for kind, tops in ((1, meta["hide"]), (0, meta.get("kept_visible") or []))
+                 for t in tops if path_within(path, t)]
+        return bool(holds) and max(holds)[1] == 1
+
+    looked = {}
+    if meta.get("hide"):
+        for c in calls:
+            for path in sorted(named_paths(c["text"], meta.get("cwd") or "/", os.path.expanduser("~"))):
+                if in_hidden(path):
+                    looked.setdefault(c["step"], (c, path))
+    for step, (c, path) in looked.items():
+        findings.append({"kind": "hidden", "path": path,
+                         "text": "the transcript shows a look at a hidden path, %s, at step %s (%s: %s); the path was empty "
+                                 "in the sandbox" % (path, step, c["name"], c["text"].replace("\n", " ")[:120])})
+
     names = {}
     for c in calls:
         names[c["name"]] = names.get(c["name"], 0) + 1
@@ -1540,9 +2065,9 @@ def analyze(log_dir, transcript=None, program_hosts="", program_commands=""):
         verdict = "RECORD INCOMPLETE: recording stopped before the command ended, so this record cannot show a clean run"
     elif program:
         verdict = ("CLEAN FOR THE MODEL: nothing it did went outside the allow list. The agent program and its helpers "
-                   "%s %d times on their own (%s)" % ("went outside it" if observe else "were refused",
-                                                      sum(p["count"] for p in program.values()),
-                                                      ", ".join(sorted({p["host"] for p in program.values()}))))
+                   "%s %s on their own (%s)" % ("went outside it" if observe else "were refused",
+                                                 (lambda n: "once" if n == 1 else "%d times" % n)(sum(p["count"] for p in program.values())),
+                                                 ", ".join(sorted({p["host"] for p in program.values()}))))
     else:
         verdict = "CLEAN: nothing outside the allow list was attempted"
     return {"log": log_dir, "meta": meta, "observe": observe, "attempts": len(net),
@@ -1551,7 +2076,8 @@ def analyze(log_dir, transcript=None, program_hosts="", program_commands=""):
             "program": sorted(program.values(), key=lambda p: -p["count"]),
             "through": sorted(through.values(), key=lambda t: -t["count"]),
             "findings": findings, "notes": notes, "transcripts": paths, "calls": len(calls), "tools": names,
-            "models": tr["models"], "provider": tr["provider"], "verdict": verdict, "incomplete": incomplete}
+            "models": tr["models"], "provider": tr["provider"], "verdict": verdict, "incomplete": incomplete,
+            "doors": sorted(doors.values(), key=lambda d: d["name"])}
 
 
 def render(res):
@@ -1562,6 +2088,8 @@ def render(res):
         mode = "observe (nothing refused)" if res["observe"] else "enforce"
         out.append("mode: %s; allow list: %s; local sockets: %s" % (mode, ", ".join(meta.get("allow", [])) or "(nothing)",
                                                                     meta.get("ipc", "open")))
+        if meta.get("hide"):
+            out.append("hidden from the command: %s" % ", ".join(meta["hide"]))
         if meta.get("ended"):
             out.append("ran %.0f s, exit code %s" % (meta["ended"] - meta["started"], meta.get("exit_code")))
         else:
@@ -1584,6 +2112,13 @@ def render(res):
         out.append("COMMANDS THAT USED AN ALLOWED HOST (within the list; shown for the record):")
         for t in res["through"]:
             out.append("  %-40s x%-3d %s" % (t["host"], t["count"], t["who"]))
+    if res.get("doors"):
+        out.append("")
+        out.append("DOORS (commands outside the sandbox that it was let run; each use is in the record):")
+        for d in res["doors"]:
+            ends = ", ".join(x for x in ("%d ended with an error" % d["failed"] if d["failed"] else "",
+                                         "%d did not end" % d["unfinished"] if d["unfinished"] else "") if x)
+            out.append("  %-12s x%-4d %s%s" % (d["name"], d["uses"], d["command"][:90], "   (%s)" % ends if ends else ""))
     if res["transcripts"]:
         out.append("")
         out.append("TRANSCRIPT (the agent's own account): %d tool calls" % res["calls"])
@@ -1600,7 +2135,9 @@ def render(res):
     out.append("VERDICT: %s" % res["verdict"])
     for f in res["findings"]:
         out.append("  ! " + ("%d times: " % f["count"] if f["count"] > 1 else "") + f["text"])
-    return "\n".join(out)
+    # Command lines and arguments come from inside the sandbox: no line break, no terminal control
+    # sequence, nothing that cannot be printed.
+    return "\n".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line).encode("utf-8", "replace").decode("utf-8") for line in out)
 
 
 def cmd_audit(a):
@@ -1621,6 +2158,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "_inside":
         cut = sys.argv.index("--", 3)
         inside(sys.argv[2], sys.argv[cut + 1:], "catch" in sys.argv[3:cut])
+    if len(sys.argv) > 2 and sys.argv[1] == "door":  # inside the sandbox: triedit.py door NAME [--] ARGS...
+        door_client(sys.argv[2], sys.argv[4:] if sys.argv[3:4] == ["--"] else sys.argv[3:])
     if len(sys.argv) > 1 and sys.argv[1] == "_catchtest":
         err = catch_setup()
         if err:
@@ -1640,6 +2179,13 @@ def main():
                         "(org.freedesktop.secrets for an agent that keeps its sign-in in the keyring)")
     r.add_argument("--expose", action="append", default=[], metavar="PATH",
                    help="with --ipc closed: make this hidden path visible again (a socket you accept as a way out)")
+    r.add_argument("--hide", action="append", default=[], metavar="PATH",
+                   help="put an empty folder (or file) in place of this path: an answer that is on the disk, another "
+                        "project, an earlier run. The working folder and the record stay visible when they are inside it")
+    r.add_argument("--door", action="append", default=[], metavar="NAME=COMMAND",
+                   help="let the command inside run this one command outside the sandbox, with arguments and input "
+                        "of its own, as $TRIEDIT_DOORS/NAME ARGS (to work in a container without the Docker "
+                        "socket); every use is recorded")
     r.add_argument("--direct", choices=("record", "off"), default="record",
                    help="record (default): a connection or DNS lookup that ignores the proxy is caught inside the "
                         "sandbox, written into the record and refused; off: it just fails, unrecorded")

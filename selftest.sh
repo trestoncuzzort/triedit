@@ -207,6 +207,110 @@ EOF
     && echo "ok    --dbus-talk with a long record path" || { echo "FAIL  --dbus-talk with a long record path"; fail=1; }
 fi
 
+# Hiding paths, and doors to a command outside. In the home folder: /tmp is replaced anyway.
+H="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/triedit-selftest-XXXXXX")"
+mkdir -p "$H/answers/deep" "$H/project/work/inner" "$H/project/other" "$H/tool/sub" "$H/recs" "$H/mv/recs"
+echo secret > "$H/answers/deep/key.txt"; echo secret > "$H/one-file.txt"
+echo secret > "$H/project/work/inner/key.txt"; echo secret > "$H/project/work/inner-file.txt"
+echo other > "$H/project/other/notes.txt"; echo kept > "$H/project/work/kept.txt"
+cp "$T" "$H/tool/sub/triedit.py"; cp lib.sh "$H/project/work/"
+cat > "$H/outside.sh" <<'EOF'
+#!/bin/sh
+# Stands in for "run this in the container": a command that runs outside the sandbox.
+case "$1" in
+  where) [ "$(ls /proc | grep -c '^[0-9]')" -gt 20 ] && echo outside || echo inside; pwd ;;
+  args)  shift; for a in "$@"; do printf '[%s]' "$a"; done; echo ;;
+  upper) tr a-z A-Z ;;
+  code)  exit "$2" ;;
+  big)   head -c 3000000 /dev/zero ;;
+  err)   echo problem >&2 ;;
+  slow)  sleep 300 ;;
+  closein) exec 0<&-; sleep 1; echo done ;;
+  stubborn) trap "" TERM; sleep 300 ;;
+esac
+EOF
+chmod +x "$H/outside.sh"
+cat > "$H/project/work/hide.sh" <<'EOF'
+. ./lib.sh
+H="$1"; D="$TRIEDIT_DOORS"
+check "--hide: a hidden folder is empty"             0      "$(ls -A "$H/answers" | wc -l)"
+check "--hide: a hidden file is empty"               0      "$(wc -c < "$H/one-file.txt")"
+check "--hide: nothing can be put there"             no     "$(touch "$H/answers/x" 2>/dev/null && echo yes || echo no)"
+check "--hide: the working folder stays, inside a hidden folder" "kept written" "$(cat kept.txt) $(echo x > new.txt && echo written)"
+check "--hide: the rest of that folder is gone"      work   "$(ls "$H/project" | tr '\n' ' ' | sed 's/ $//')"
+check "--hide: a folder and a file inside the working folder" "0 0" "$(ls -A inner | wc -l) $(wc -c < inner-file.txt)"
+check "the folder above the record cannot be moved away" no "$( (mv "$H/recs" "$H/recs-moved") 2>/dev/null && echo yes || echo no)"
+check "triedit's own file cannot be changed"         no     "$( (echo x >> "$2") 2>/dev/null && echo yes || echo no)"
+check "--door: the file it runs cannot be changed"   no     "$( (echo x >> "$H/outside.sh") 2>/dev/null && echo yes || echo no)"
+check "--door: nor moved away, nor the folder above it" "no no" "$( (mv "$H/outside.sh" "$H/o2.sh") 2>/dev/null && echo yes || echo no) $( (mv "$H" "$H-2") 2>/dev/null && echo yes || echo no)"
+check "--door: its command runs outside, in the folder the run started from" "outside $H/project/work" "$("$D/out" where | tr '\n' ' ' | sed 's/ $//')"
+check "--door: arguments arrive as they were given"  '[two words][--user][a"b][*]' "$("$D/out" args 'two words' --user 'a"b' '*')"
+check "--door: input goes through"                   SHOUT  "$(echo shout | "$D/out" upper)"
+check "--door: the exit code comes back"             7      "$("$D/out" code 7; echo $?)"
+check "--door: a large output arrives whole"         3000000 "$("$D/out" big | wc -c)"
+check "--door: error output stays apart"             problem "$("$D/out" err 2>&1 >/dev/null)"
+check "--door: a command that stops reading its input is left to finish" done "$(head -c 3000000 /dev/zero | "$D/out" closein)"
+check "--door: one that was not opened"              125    "$(python3 "$2" door nosuch x 2>/dev/null; echo $?)"
+check "--door: the Docker socket is still hidden"    no     "$(test -e /run/docker.sock && echo yes || echo no)"
+"$D/out" slow & sleep 1; kill $!   # a use that is cut short
+"$D/out" stubborn & sleep 1; kill $!   # and one whose command ignores the request to stop
+exit $bad
+EOF
+( cd "$H/project/work" && python3 "$T" run --hide "$H/answers" --hide "$H/one-file.txt" --hide "$H/project" \
+    --hide "$H/project/work/inner" --hide "$H/project/work/inner-file.txt" \
+    --allow example.com --door out="$H/outside.sh" --log "$H/recs/log" -- bash hide.sh "$H" "$T" ) || fail=1
+sleep 0.5
+[ -z "$(pgrep -f "$H/outside.sh")" ] && echo "ok    --door: a use that is cut short stops its command outside" \
+  || { echo "FAIL  a door's command was left running outside"; fail=1; }
+[ "$(cat "$H/answers/deep/key.txt" "$H/one-file.txt" "$H/project/other/notes.txt" "$H/project/work/inner/key.txt" | tr '\n' ' ')" = "secret secret other secret " ] \
+  && echo "ok    --hide: what was hidden is untouched outside" || { echo "FAIL  hidden files changed outside"; fail=1; }
+out="$(cd "$H/project/work" && python3 "$H/tool/sub/triedit.py" run --allow example.com --hide "$H/tool" --door out="$H/outside.sh" \
+        --log "$H/tool/log" -- sh -c 'ls "$1/tool"; "$TRIEDIT_DOORS/out" args a; curl -s -m 20 -o /dev/null -w "%{http_code}" https://example.com' sh "$H" 2>/dev/null | tr '\n' ' ')"
+[ "$out" = "log sub [a] 200" ] && echo "ok    --hide: triedit's own folder and the record stay when they are inside a hidden folder" \
+  || { echo "FAIL  hiding the folder above triedit's own and the record: '$out'"; fail=1; }
+ln -s "$T" "$H/tool/link.py"
+out="$(cd "$H/project/work" && python3 "$H/tool/link.py" run --allow example.com --hide "$H/tool" --log "$H/log-link" -- echo fine 2>/dev/null)"
+[ "$out" = fine ] && echo "ok    --hide: started through a link that is inside a hidden folder" \
+  || { echo "FAIL  started through a link inside a hidden folder: '$out'"; fail=1; }
+# The record's folder is moved from outside while a run is going on: the run says so and keeps writing the real one.
+( cd "$H/project/work" && python3 "$T" run --allow example.com --log "$H/mv/recs/log" -- sleep 3 ) 2> "$H/mv/err.txt" &
+sleep 1.5; mv "$H/mv/recs" "$H/mv/recs-real"; mkdir -p "$H/mv/recs/log"; wait $!
+grep -q "record folder was moved" "$H/mv/err.txt" && grep -q record_moved "$H/mv/recs-real/log/run.json" && [ ! -e "$H/mv/recs/log/run.json" ] \
+  && echo "ok    a record folder that is moved during the run is noticed, and the real one is completed" \
+  || { echo "FAIL  a moved record folder went unnoticed: $(cat "$H/mv/err.txt")"; fail=1; }
+python3 "$T" run --hide "$H/nothing-here" --log "$H/log-bad" -- true 2>/dev/null; [ $? -ne 0 ] && [ ! -e "$H/log-bad/network.jsonl" ] \
+  && echo "ok    --hide: a path that does not exist stops the run" || { echo "FAIL  --hide of a missing path was accepted"; fail=1; }
+python3 - "$T" "$H" <<'EOF' || fail=1
+import json, os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import triedit
+H, bad = sys.argv[2], 0
+def check(name, want, got):
+    global bad
+    good = want == got
+    bad |= not good
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else ": expected %r, got %r" % (want, got)))
+uses = triedit.record_doors(H + "/recs/log")
+check("record: each use of a door, with what was sent and how it ended",
+      [(["where"], 0), (["args", "two words", "--user", 'a"b', "*"], 0), (["upper"], 0), (["code", "7"], 7), (["big"], 0), (["err"], 0)],
+      [(u["argv"], u.get("exit")) for u in uses[:6]])
+check("record: what was typed into a door", "shout\n", uses[2].get("stdin_head"))
+check("record: the uses that were cut short are closed too", [(["slow"], True), (["stubborn"], True)],
+      [(u["argv"], u.get("exit", 0) != 0 or u.get("cut", False)) for u in uses[7:9]])
+check("record: the command that stopped reading ended by itself", (["closein"], 0), (uses[6]["argv"], uses[6].get("exit")))
+check("record: who called, read from outside", (True, True),
+      (" door out " in uses[0]["chain"][0], any("hide.sh" in c for c in uses[0]["chain"][1:])))
+res = triedit.analyze(H + "/recs/log")
+check("run: says what was hidden and which door was open",
+      ([H + "/answers", H + "/one-file.txt", H + "/project", H + "/project/work/inner", H + "/project/work/inner-file.txt"], ["out"]),
+      (res["meta"].get("hide"), sorted(res["meta"].get("doors", {}))))
+text = triedit.render(res)
+check("audit: lists the door and what was hidden", (True, True), ("DOORS" in text and "x9" in text, "hidden from the command" in text))
+check("record: no socket or helper file is left in it", ["network.jsonl", "run.json"], sorted(os.listdir(H + "/recs/log")))
+sys.exit(bad)
+EOF
+rm -rf "$H"
+
 leftovers="$(pgrep -f "$B" | grep -v "^$$\$" | tr '\n' ' ')"
 [ -z "$leftovers" ] && echo "ok    no processes left behind" || { echo "FAIL  processes left behind: $leftovers"; fail=1; }
 
