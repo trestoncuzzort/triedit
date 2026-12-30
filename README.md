@@ -67,7 +67,7 @@ VERDICT: 4 FINDING(S)
 | A tunnel that does not start with TLS | Refused |
 | A local socket to a program outside: the session bus (`systemd-run --user`), Docker, a running browser | `/run` and `/tmp` are replaced, and every socket a program on the machine is listening on is masked, wherever its file is. `--dbus-talk NAME` lets one bus service through (an agent that keeps its sign-in in the keyring needs `org.freedesktop.secrets`); `--expose PATH` brings one path back |
 | An answer that is already on the disk: a reference implementation, an earlier run | Readable unless you name it: `--hide PATH` puts an empty read-only folder in its place, and the audit reports a step that looks there |
-| The agent program's own folder, with its earlier sessions in it | Readable unless you replace it: `--replace PATH=WITH` shows a folder you prepared in its place. Refused when `WITH` would open the record, triedit, a door's file, a hidden path or what another `--replace` covers; a socket that a program outside holds open inside `WITH` is masked there too |
+| The agent program's own folder, with its earlier sessions in it | Readable unless you replace it: `--replace PATH=WITH` shows a folder you prepared in its place. Refused when `WITH` would open the record, triedit, a door's file, a hidden path, or is, holds or is inside a replaced path (its own `PATH` too); a socket that a program outside holds open inside `WITH` is masked there too |
 | A folder that is kept on another machine (NFS, SMB, sshfs, rclone) | Not closed: `run` warns, records the folder, and the audit notes it |
 | Signals to, or a look at, other processes | Own process namespace |
 | Editing the record | The log folder is read-only inside |

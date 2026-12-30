@@ -304,7 +304,8 @@ kill $listener 2>/dev/null
   || { echo "FAIL  --replace: '$out', real folder: $(ls "$H/state" | tr '\n' ' '), real file: $(cat "$H/token")"; fail=1; }
 refused=0
 for spec in "$H/state=$H/recs" "$H/state=$(dirname "$T")" "$H/project=$H/copy" "$H/state=$H/token" "$H/recs=$H/copy" \
-            "$H/token=$H/outside.sh" "$H/state=$H/nothing-here" "$H/state"; do
+            "$H/token=$H/outside.sh" "$H/state=$H/nothing-here" "$H/state" \
+            "$H/deep/par/state=$H/deep/par" "$H/state=$H/state/sessions"; do
   ( cd "$H/project/work" && python3 "$T" run --replace "$spec" --door out="$H/outside.sh" --log "$H/recs/log-rep-bad" -- true ) 2>/dev/null \
     || refused=$((refused + 1))
 done
@@ -314,9 +315,9 @@ out="$(cd "$H/project/work" && python3 "$T" run --replace "$H/state=$H/copy" --h
   || refused=$((refused + 1))
 ( cd "$H/project/work" && python3 "$T" run --replace "$H/state=/run/user/$(id -u)" --log "$H/recs/log-rep-bad" -- true ) 2>/dev/null \
   || refused=$((refused + 1))
-[ $refused -eq 11 ] && [ ! -e "$H/recs/log-rep-bad/network.jsonl" ] \
-  && echo "ok    --replace: refused when it would open the record, triedit, a door's file, a hidden path, another replaced path, the sockets' folders or the working folder" \
-  || { echo "FAIL  --replace: $refused of 11 unsafe uses were refused"; fail=1; }
+[ $refused -eq 13 ] && [ ! -e "$H/recs/log-rep-bad/network.jsonl" ] \
+  && echo "ok    --replace: refused when it would open the record, triedit, a door's file, a hidden path, a replaced path, the sockets' folders or the working folder" \
+  || { echo "FAIL  --replace: $refused of 13 unsafe uses were refused"; fail=1; }
 out="$(env -u TRIEDIT_DOORS sh "$(dirname "$T")/examples/gba-eval/box" x 2>&1; echo " $?")"
 case "$out" in *"no door is open here"*" 125") echo "ok    the example's box, outside a sandbox, finds no door" ;;
   *) echo "FAIL  the example's box outside a sandbox: $out"; fail=1 ;; esac

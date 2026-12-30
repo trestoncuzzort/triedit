@@ -1216,10 +1216,10 @@ def cmd_run(a):
         if path == other or any(within(path, p) or within(p, path) for p in replace):
             sys.exit("triedit: --replace %s: it is replaced with itself, or is inside another replaced path" % left)
         replace[path] = other
-    for path, other in replace.items():  # nor may one of them show what another one covers
+    for path, other in replace.items():  # nor may one of them show what it covers itself, or what another one does
         for p in replace:
-            if p != path and (within(p, other) or within(other, p)):
-                sys.exit("triedit: --replace %s: what takes its place is, holds or is inside %s, which is replaced too"
+            if within(p, other) or within(other, p):
+                sys.exit("triedit: --replace %s: what takes its place is, holds or is inside %s, which is replaced"
                          % (path, p))
     for path in hide:
         if any(within(path, p) for p in replace):
