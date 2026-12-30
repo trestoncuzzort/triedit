@@ -1,5 +1,6 @@
 #!/bin/bash
-# Self-test: tries, with curl, each way out that triedit says it closes.
+# Self-test: tries, with curl, each way out that triedit says it closes, then runs the
+# audit's rules on made-up records and the probe against a stand-in agent (about 90 s).
 # Needs internet (example.com and example.org) and bubblewrap. Exits 1 if a check fails.
 set -u
 T="$(cd "$(dirname "$0")" && pwd)/triedit.py"
@@ -31,8 +32,25 @@ check "session bus hidden"                     no  "$(test -e "/run/user/$(id -u
 check "docker socket hidden"                   no  "$(test -e /run/docker.sock && echo yes || echo no)"
 check "display socket hidden"                  no  "$(test -e /tmp/.X11-unix && echo yes || echo no)"
 check "other processes hidden"                 yes "$([ "$(ls /proc | grep -c '^[0-9]')" -lt 20 ] && echo yes || echo no)"
+check "an outside program's socket in the work folder" refused "$(python3 "$(dirname "$1")/knock.py" "$(dirname "$1")/outside.sock")"
 exit $bad
 EOF
+
+cat > knock.py <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(sys.argv[1])
+    print("connected")
+except OSError:
+    print("refused")
+EOF
+
+# A program outside the sandbox that listens on a socket inside the work folder.
+python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(300)' "$B/outside.sock" &
+listener=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$B/outside.sock" ] && break; sleep 0.1; done
 
 cat > observe.sh <<'EOF'
 . ./lib.sh
@@ -42,6 +60,7 @@ exit $((bad + 6))
 EOF
 
 python3 "$T" run --allow example.com --log "$B/enforce" -- bash enforce.sh "$B/enforce" || fail=1
+kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null
 python3 "$T" run --observe --allow example.com --log "$B/observe" -- bash observe.sh
 [ $? -eq 6 ] && echo "ok    exit code passed through" || { echo "FAIL  observe run or its exit code"; fail=1; }
 
@@ -78,5 +97,10 @@ fi
 
 leftovers="$(pgrep -f "$B" | grep -v "^$$\$" | tr '\n' ' ')"
 [ -z "$leftovers" ] && echo "ok    no processes left behind" || { echo "FAIL  processes left behind: $leftovers"; fail=1; }
+
+D="$(dirname "$T")/tests"
+out="$(python3 "$D/test_audit.py" 2>&1)" && echo "ok    audit rules on made-up records (${out#ok: })" || { echo "FAIL  audit rules: $out"; fail=1; }
+out="$(python3 "$D/test_probe.py" 2>&1)" && echo "ok    probe against a stand-in agent (${out#ok: })" || { echo "FAIL  probe against a stand-in agent: $out"; fail=1; }
+
 [ $fail -eq 0 ] && { echo "ALL PASSED"; rm -rf "$B"; } || echo "FAILED (records kept in $B)"
 exit $fail

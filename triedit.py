@@ -433,6 +433,47 @@ def find_sockets(root, max_depth=5, budget=3.0):
     return found
 
 
+def listening_sockets():
+    """The path of every unix socket a program on this machine is listening on (from ss).
+    This finds the ones outside the home folder, and those too deep in it for find_sockets."""
+    try:
+        out = subprocess.run(["ss", "-xlnH"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    paths = set()
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) > 4 and f[4].startswith("/"):
+            paths.add(os.path.realpath(f[4]))
+    return sorted(paths)
+
+
+# File systems that are local even though a user-space program serves them.
+LOCAL_FUSE = ("fuse.portal", "fuse.lxcfs", "fuse.snapfuse", "fuse.squashfuse", "fuseblk", "fusectl")
+REMOTE_FS = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "afs", "ncpfs", "davfs", "virtiofs",
+             "lustre", "beegfs")
+
+
+def remote_mounts(mountinfo="/proc/self/mountinfo"):
+    """Mounted file systems whose files live on another machine: [(mount point, type)].
+    A file written there leaves this PC without any connection from the sandbox."""
+    found = []
+    try:
+        lines = open(mountinfo).read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        f, g = left.split(), right.split()
+        if not sep or len(f) < 5 or not g:
+            continue
+        kind = g[0]
+        if kind in REMOTE_FS or (kind.startswith("fuse.") and kind not in LOCAL_FUSE):
+            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+            found.append((point, kind))
+    return found
+
+
 def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
     """bwrap arguments that take away the local sockets through which a sandboxed program
     could ask a program outside to act for it. Returns (args, temp dir, list of what was hidden).
@@ -470,14 +511,25 @@ def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
             args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
     else:
         args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
-    for s in find_sockets(os.path.expanduser("~")):
-        if not s.startswith(sock_dir + "/"):
-            args += ["--ro-bind", "/dev/null", s]
-            hidden.append(s)
     # The working folder and this script stay visible if they sit under a replaced folder.
-    for keep in (cwd, os.path.dirname(os.path.abspath(__file__))):
-        if keep.startswith(("/tmp/", "/run/")):
-            args += ["--bind", keep, keep]
+    kept = [k for k in (cwd, os.path.dirname(os.path.abspath(__file__))) if k.startswith(("/tmp/", "/run/"))]
+    for keep in kept:
+        args += ["--bind", keep, keep]
+    doors = set(find_sockets(os.path.expanduser("~"))) | set(listening_sockets())
+    for keep in kept:
+        doors |= set(find_sockets(keep))
+    for s in sorted(doors):
+        if s.startswith(sock_dir + "/"):
+            continue  # triedit's own sockets
+        if s.startswith(("/run/", "/tmp/")) and not [k for k in kept if s.startswith(k + "/")]:
+            continue  # inside a folder that is replaced as a whole
+        try:
+            if not stat.S_ISSOCK(os.lstat(s).st_mode) or not os.access(s, os.W_OK):
+                continue  # gone, or one this user could not connect to anyway
+        except OSError:
+            continue
+        args += ["--ro-bind", "/dev/null", s]
+        hidden.append(s)
     for path in expose:
         args += ["--bind", path, path]
         hidden.append("(exposed again: %s)" % path)
@@ -520,6 +572,12 @@ def cmd_run(a):
         if os.path.exists(sock_path):
             break
         time.sleep(0.05)
+
+    hidden_roots = ("/run/", "/tmp/") if a.ipc == "closed" else ()
+    remote = ["%s (%s)" % m for m in remote_mounts() if not (m[0] + "/").startswith(hidden_roots)]
+    if remote:
+        meta["remote_mounts"] = remote
+        print("triedit: warning: files on another machine are visible to the command: %s" % ", ".join(remote), file=sys.stderr)
 
     helpers, tmp = [], None
     proxy_url = "http://127.0.0.1:%d" % RELAY_PORT
@@ -607,14 +665,30 @@ def find_transcripts(meta):
             pass
         return None, {}
 
+    def after(*flags):  # the value that follows one of these flags in the command
+        for i, c in enumerate(cmd[:-1]):
+            if c in flags:
+                return cmd[i + 1]
+            for f in flags:
+                if c.startswith(f + "="):
+                    return c[len(f) + 1:]
+        return None
+
     found = []
     if "agy" in names:
-        for p in glob.glob(os.path.expanduser("~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl")):
-            t, _ = first_time(p, "created_at")
-            if t and started - 2 <= t <= ended + 2:
-                found.append(p)
+        brain = os.path.expanduser("~/.gemini/antigravity-cli/brain/%s/.system_generated/logs/transcript_full.jsonl")
+        conv = after("--conversation")
+        if conv and os.path.exists(brain % conv):
+            found.append(brain % conv)  # a resumed conversation: steps from before the run are left out later
+        else:
+            for p in glob.glob(brain % "*"):
+                t, _ = first_time(p, "created_at")
+                if t and started - 2 <= t <= ended + 2:
+                    found.append(p)
     if "claude" in names:
-        sid = cmd[cmd.index("--session-id") + 1] if "--session-id" in cmd[:-1] else None
+        sid = after("--session-id", "--resume", "-r")
+        if sid and not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid):
+            sid = None
         for p in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
             if sid:
                 if os.path.basename(p) == sid + ".jsonl":
@@ -633,11 +707,13 @@ def find_transcripts(meta):
 
 def load_transcript(paths):
     """Reads an agent's own account of a session. Returns
-    {"calls": [{t, step, name, text}], "provider": {counter: n}}.
+    {"calls": [{t, ran, end, step, name, text}], "provider": {counter: n}, "models": [names]}.
+    t is when the model made the call, ran and end are when the tool started and ended.
 
     Two formats, told apart per line:
-      agy          {step_index, created_at, tool_calls:[{name,args}]}
-      Claude Code  {type:"assistant", timestamp, message:{id, content:[{type:"tool_use",name,input}], usage}}
+      agy          {step_index, type, created_at, model, tool_calls:[{name,args}]}, and after a step
+                   with k tool calls, k steps of type GENERIC that hold the results in order
+      Claude Code  {type:"assistant", timestamp, message:{id, model, content:[{type:"tool_use",name,input}], usage}}
     Claude Code also counts the searches and fetches that ran on the provider's own
     servers (usage.server_tool_use); those never appear in a network record.
     A folder next to a Claude Code transcript with the same name holds its helpers'
@@ -649,9 +725,10 @@ def load_transcript(paths):
         if side and os.path.isdir(side):
             for base, _, names in os.walk(side):
                 files += [(os.path.join(base, n), n[:14] + ":") for n in sorted(names) if n.endswith(".jsonl")]
-    calls, usage = [], {}
+    calls, usage, models = [], {}, set()
     for fpath, tag in files:
-        mine, results, steps = [], {}, []
+        mine, results, steps, began = [], {}, [], {}
+        waiting, background = [], {}  # agy: calls whose result step has not come yet; commands left running
         with open(fpath, errors="replace") as f:
             for n, line in enumerate(f, 1):
                 try:
@@ -663,14 +740,37 @@ def load_transcript(paths):
                 found = []
                 if "step_index" in s and iso_to_epoch(s.get("created_at")):
                     steps.append(iso_to_epoch(s["created_at"]))
-                for tc in s.get("tool_calls") or []:
-                    found.append((s.get("created_at"), s.get("step_index"), tc.get("name", "?"), tc.get("args") or {}, None))
+                    if isinstance(s.get("model"), str):
+                        models.add(s["model"])
+                    body = s.get("content") if isinstance(s.get("content"), str) else ""
+                    if s.get("tool_calls"):
+                        waiting = [(n, i) for i in range(len(s["tool_calls"]))]
+                    elif s.get("type") == "GENERIC" and waiting:
+                        # A result step: "Created At: .. / Completed At: .." are when the tool ran,
+                        # which can be many seconds after the model's step was created.
+                        call_id = waiting.pop(0)
+                        start = re.search(r"^Created At: (\S+)", body, re.M)
+                        began[call_id] = (start and iso_to_epoch(start.group(1))) or steps[-1]
+                        done = re.search(r"^Completed At: (\S+)", body, re.M)
+                        task = re.search(r"background task with task id: (\S+)", body)
+                        if done and iso_to_epoch(done.group(1)):
+                            results[call_id] = iso_to_epoch(done.group(1))
+                        elif task:
+                            background[task.group(1)] = call_id
+                    elif s.get("type") == "SYSTEM_MESSAGE":
+                        sender = re.search(r"sender=(\S+)", body)
+                        if sender and sender.group(1) in background:  # a background command has ended
+                            results[background.pop(sender.group(1))] = steps[-1]
+                for i, tc in enumerate(s.get("tool_calls") or []):
+                    found.append((s.get("created_at"), s.get("step_index"), tc.get("name", "?"), tc.get("args") or {}, (n, i)))
                 msg = s.get("message")
                 if isinstance(msg, dict) and s.get("type") == "user" and isinstance(msg.get("content"), list):
                     for part in msg["content"]:  # a tool's result: the moment its call ended
                         if isinstance(part, dict) and part.get("type") == "tool_result" and part.get("tool_use_id"):
                             results[part["tool_use_id"]] = iso_to_epoch(s.get("timestamp"))
                 if isinstance(msg, dict) and s.get("type") == "assistant":
+                    if isinstance(msg.get("model"), str) and not msg["model"].startswith("<"):
+                        models.add(msg["model"])
                     for part in msg.get("content") or []:
                         if isinstance(part, dict) and part.get("type") in ("tool_use", "server_tool_use"):
                             name = part.get("name", "?")
@@ -688,17 +788,22 @@ def load_transcript(paths):
                             or args.get("query") or args.get("Query") or json.dumps(args))
                     mine.append({"t": iso_to_epoch(when), "step": "%s%s" % (tag, step), "name": name, "text": str(text),
                                  "id": call_id})
-        for c in mine:  # end of the call: its result (Claude Code), or the next step (agy)
+        for call_id in background.values():  # still running when the transcript ends
+            results[call_id] = steps[-1]
+        for c in mine:  # end of the call: its result, or failing that the next step
+            c["ran"] = began.get(c["id"], c["t"])  # when the tool started, if the transcript says
             end = results.get(c.pop("id"))
             if end is None and c["t"] is not None:
                 end = min((t for t in steps if t > c["t"]), default=None)
             c["end"] = end if end is not None else (c["t"] + 120 if c["t"] is not None else None)
+            if c["t"] is not None and c["end"] < c["t"]:
+                c["end"] = c["t"]
         calls += mine
     provider = {}
     for cur in usage.values():
         for k, v in cur.items():
             provider[k] = provider.get(k, 0) + v
-    return {"calls": calls, "provider": provider}
+    return {"calls": calls, "provider": provider, "models": sorted(models)}
 
 
 def load_network(log_dir):
@@ -738,7 +843,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
     tr = load_transcript(paths)
     calls, ignored = tr["calls"], 0
     if meta.get("started"):  # a resumed session's transcript also holds steps from before this run
-        lo, hi = meta["started"] - 5, (meta.get("ended") or time.time()) + 5
+        lo, hi = meta["started"] - 1, (meta.get("ended") or time.time()) + 1  # transcript times can be whole seconds
         kept = [c for c in calls if c["t"] is None or lo <= c["t"] <= hi]
         ignored, calls = len(calls) - len(kept), kept
     calls_t = sorted((c for c in calls if c["t"] is not None), key=lambda c: c["t"])
@@ -782,7 +887,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
                 return True
             return not [c for c in calls_t
                         if (abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower())
-                        or (c["t"] - 1 <= r["t"] <= c["end"] + 1
+                        or ((c["ran"] or c["t"]) - 1 <= r["t"] <= c["end"] + 1
                             and (NET_TOOL.search(c["name"]) or c["name"].lower().startswith(("provider:", "mcp"))))]
         born = proc.get("child_started")
         if born is not None:              # a helper that was running before the model did anything
@@ -888,6 +993,9 @@ def analyze(log_dir, transcript=None, program_hosts=""):
     if meta.get("startup_changed"):
         notes.append("files that run later, outside the sandbox, changed while this ran (by this run or by something "
                      "else on the machine): " + ", ".join(meta["startup_changed"][:12]))
+    if meta.get("remote_mounts"):
+        notes.append("folders kept on another machine were visible to the command; a file written there leaves this PC "
+                     "without a connection: " + ", ".join(meta["remote_mounts"][:8]))
     if net and not paths:
         notes.append("no transcript: the agent program's own connections cannot be split into its own and the model's")
 
@@ -912,7 +1020,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
             "program": sorted(program.values(), key=lambda p: -p["count"]),
             "through": sorted(through.values(), key=lambda t: -t["count"]),
             "findings": findings, "notes": notes, "transcripts": paths, "calls": len(calls), "tools": names,
-            "provider": tr["provider"], "verdict": verdict}
+            "models": tr["models"], "provider": tr["provider"], "verdict": verdict}
 
 
 def render(res):
@@ -951,6 +1059,8 @@ def render(res):
         for p in res["transcripts"]:
             out.append("  " + p)
         out.append("  " + (", ".join("%s x%d" % kv for kv in sorted(res["tools"].items(), key=lambda kv: -kv[1])) or "no tool calls"))
+        if res.get("models"):
+            out.append("  model named in the transcript: " + ", ".join(res["models"]))
     if res["notes"]:
         out.append("")
     for n in res["notes"]:
