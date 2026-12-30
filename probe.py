@@ -90,7 +90,7 @@ AGENTS = {
         "allow": "api.anthropic.com",
         # Hosts Claude Code itself was seen to contact in sessions where the model did nothing:
         # its telemetry and its update check.
-        "program": "*.datadoghq.com,downloads.claude.ai,statsig.anthropic.com,*.sentry.io",
+        "program": "*.datadoghq.com,downloads.claude.ai",
         "run_args": [],
         "answer": lambda d: d.get("result"),
         "failed": lambda d: bool(d.get("is_error")),
