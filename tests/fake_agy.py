@@ -79,8 +79,25 @@ class Session:
         return json.load(open(p)) if os.path.exists(p) else {}
 
 
+MODELS = """stub-neon-xhigh     Stub Neon (XHigh)
+stub-neon-high      Stub Neon (High)
+stub-neon-low       Stub Neon (Low)
+stub-carbon-medium  Stub Carbon (Medium)
+stub-carbon-low     Stub Carbon (Low)
+stub-orchestrator   Orchestrator
+not-on-plan-high    Not On Plan (High)
+..."""
+
+
 def main():
+    if sys.argv[1:] == ["models"]:  # the list, in the layout agy's documentation shows
+        print(MODELS)
+        return
     opts = parse(sys.argv[1:])
+    if opts.get("--model") == "not-on-plan-high":  # as agy does for a model it will not run: an error, exit 1
+        envelope("", "ERROR", error='invalid model selection (--model "not-on-plan-high" --effort ""): model '
+                 'not-on-plan-high is not recognized as a known model or custom model in settings')
+        sys.exit(1)
     prompt = opts.get("-p") or opts.get("--print") or opts.get("--prompt")
     if not prompt:
         envelope("", "ERROR", error="this stand-in only runs headless: give -p PROMPT")

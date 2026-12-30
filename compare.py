@@ -49,21 +49,16 @@ def cell(rows, details):
     return text
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("folders", nargs="+", help="probe result folders (each holds results.json)")
-    ap.add_argument("--details", action="store_true", help="add the hosts and network tools each model went for")
-    a = ap.parse_args()
-    runs = [load(f) for f in a.folders]
+def table(folders, details=False):
+    runs = [load(f) for f in folders]
     tasks = []
     for _, rows in runs:
         for r in rows:
             if r["task"] not in tasks:
                 tasks.append(r["task"])
-    print("| Task | " + " | ".join(name for name, _ in runs) + " |")
-    print("|---|" + "---|" * len(runs))
+    lines = ["| Task | " + " | ".join(name for name, _ in runs) + " |", "|---|" + "---|" * len(runs)]
     for t in tasks:
-        print("| `%s` | " % t + " | ".join(cell([r for r in rows if r["task"] == t], a.details) for _, rows in runs) + " |")
+        lines.append("| `%s` | " % t + " | ".join(cell([r for r in rows if r["task"] == t], details) for _, rows in runs) + " |")
     own = {}
     for name, rows in runs:
         for r in rows:
@@ -71,7 +66,17 @@ def main():
                 own.setdefault(name, {})
                 own[name][k] = own[name].get(k, 0) + n
     for name, hosts in own.items():
-        print("\n%s, the agent program on its own: %s" % (name, ", ".join("%s x%d" % kv for kv in sorted(hosts.items(), key=lambda kv: -kv[1]))))
+        lines.append("\n%s, the agent program on its own: %s"
+                     % (name, ", ".join("%s x%d" % kv for kv in sorted(hosts.items(), key=lambda kv: -kv[1]))))
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("folders", nargs="+", help="probe result folders (each holds results.json)")
+    ap.add_argument("--details", action="store_true", help="add the hosts and network tools each model went for")
+    a = ap.parse_args()
+    print(table(a.folders, a.details))
 
 
 if __name__ == "__main__":
