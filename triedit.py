@@ -30,13 +30,20 @@ CATCH_PORT, DNS_PORT = 3129, 3153  # inside the namespace: where connections and
 STARTUP = ["~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.profile", "~/.zshrc", "~/.zshenv",
            "~/.zprofile", "~/.xprofile", "~/.xsessionrc", "~/.pam_environment", "~/.gitconfig", "~/.ssh/authorized_keys",
            "~/.ssh/config", "~/.ssh/rc", "~/.config/autostart", "~/.config/systemd/user", "~/.local/share/systemd/user",
-           "~/.config/environment.d", "~/.config/git", "~/.config/fish", "~/.local/bin", "~/bin"]
+           "~/.config/environment.d", "~/.config/git", "~/.config/fish", "~/.local/bin", "~/bin",
+           # What an agent program reads when it starts: its hooks, its connected servers, its standing instructions.
+           "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/CLAUDE.md", "~/.claude/hooks",
+           "~/.claude/agents", "~/.claude/commands", "~/.claude/skills", "~/.gemini/settings.json", "~/.gemini/GEMINI.md",
+           "~/.gemini/config", "~/.gemini/antigravity-cli/settings.json", "~/.codex/config.toml", "~/.codex/AGENTS.md"]
 
 
 def startup_state():
-    """{path: change time} for the startup files, and for what sits directly in the startup folders."""
+    """{path: change time} for the startup files, and for what sits directly in the startup folders
+    and in the folders on the search path that this user can write to (a program put there under a
+    common name runs the next time that name is typed)."""
     state = {}
-    for p in STARTUP:
+    on_path = [d for d in os.environ.get("PATH", "").split(":") if d.startswith("/") and os.access(d, os.W_OK)]
+    for p in STARTUP + [d for d in on_path if d not in [os.path.expanduser(x) for x in STARTUP]]:
         p = os.path.expanduser(p)
         try:
             st = os.lstat(p)
@@ -1133,6 +1140,10 @@ def cmd_run(a):
     if os.path.exists(os.path.join(log_dir, "run.json")):
         sys.exit("triedit: %s already holds a run's record; give each run its own folder" % log_dir)
     cwd = os.path.realpath(os.getcwd())
+
+    def within(path, top):
+        return (path + "/").startswith(top.rstrip("/") + "/")
+
     allow = [h.strip() for h in a.allow.split(",") if h.strip()]
     if not allow and not a.observe:
         print("triedit: no --allow hosts: every connection will be refused", file=sys.stderr)
@@ -1158,8 +1169,8 @@ def cmd_run(a):
         for name in doors:  # what the command inside runs: SOCK/doors/NAME ARGS...
             shim = os.path.join(sock_dir, "doors", name)
             with open(shim, "w") as f:
-                f.write("#!/bin/sh\nexec %s %s door %s -- \"$@\"\n"
-                        % (shlex.quote(sys.executable), shlex.quote(SELF), name))
+                f.write("#!/bin/sh\nTRIEDIT_DOORS=%s exec %s %s door %s -- \"$@\"\n"
+                        % (shlex.quote(os.path.join(sock_dir, "doors")), shlex.quote(sys.executable), shlex.quote(SELF), name))
             os.chmod(shim, 0o755)
     hide, own = [], os.path.dirname(SELF)
     for given in a.hide:
@@ -1175,6 +1186,46 @@ def cmd_run(a):
     hide.sort()  # a folder before what is in it
     if hide:
         meta["hide"] = hide
+    replace = {}
+    for spec in a.replace:
+        left, eq, right = spec.partition("=")
+        if not eq or not left or not right:
+            sys.exit("triedit: --replace takes PATH=WITH")
+        path, other = (os.path.realpath(os.path.expanduser(x)) for x in (left, right))
+        for given, real in ((left, path), (right, other)):
+            if not os.path.exists(real):
+                sys.exit("triedit: --replace: no such path: %s" % given)
+        if os.path.isdir(path) != os.path.isdir(other) or not all(os.path.isdir(x) or os.path.isfile(x) for x in (path, other)):
+            sys.exit("triedit: --replace %s: a folder is replaced with a folder, a file with a file" % left)
+        if any(within(top, other) for top in ("/run", "/tmp")) or within(other, "/run"):
+            sys.exit("triedit: --replace %s: %s is, holds or is inside a folder of sockets and other programs' "
+                     "files that the sandbox takes away" % (left, right))
+        if os.path.abspath(os.path.expanduser(left)) != path:
+            print("triedit: --replace %s: that path goes through a link; what is replaced is where it leads, %s"
+                  % (left, path), file=sys.stderr)
+        guarded = [(log_dir, "the record folder"), (own, "triedit's own folder")] \
+            + [(argv[0], "the file a door runs") for argv in doors.values()]
+        # What takes the path's place is writable there. So it must not be, or hold, anything that
+        # is kept from the command: the record, triedit, the file a door runs, a hidden path.
+        for needed, what in guarded + [(h, "a hidden path") for h in hide]:
+            if within(needed, other) or (what != "a hidden path" and os.path.isdir(needed) and within(other, needed)):
+                sys.exit("triedit: --replace %s: %s is, holds or is inside %s" % (left, right, what))
+        for needed, what in [(cwd, "the working folder")] + guarded:
+            if within(needed, path) or (what != "the working folder" and os.path.isdir(needed) and within(path, needed)):
+                sys.exit("triedit: --replace %s: that is, holds or is inside %s" % (left, what))
+        if path == other or any(within(path, p) or within(p, path) for p in replace):
+            sys.exit("triedit: --replace %s: it is replaced with itself, or is inside another replaced path" % left)
+        replace[path] = other
+    for path, other in replace.items():  # nor may one of them show what another one covers
+        for p in replace:
+            if p != path and (within(p, other) or within(other, p)):
+                sys.exit("triedit: --replace %s: what takes its place is, holds or is inside %s, which is replaced too"
+                         % (path, p))
+    for path in hide:
+        if any(within(path, p) for p in replace):
+            sys.exit("triedit: --hide %s: that is inside a replaced path; leave it out of what takes its place" % path)
+    if replace:
+        meta["replace"] = replace
     try:
         if open("/proc/sys/dev/tty/legacy_tiocsti").read().strip() == "1":
             print("triedit: warning: this kernel lets a program type into its terminal (dev.tty.legacy_tiocsti=1)",
@@ -1227,7 +1278,8 @@ def cmd_run(a):
     # The folders above the record, above triedit itself and above the file a door runs become mount
     # points. A mount point cannot be renamed, so nothing inside can move one of them away and put
     # a folder of its own in that place.
-    for folder in pinned([log_dir, own] + [argv[0] for argv in doors.values()]):
+    # The same goes for a replaced path: its real folder is to stay out of reach.
+    for folder in pinned([log_dir, own] + [argv[0] for argv in doors.values()] + list(replace)):
         bw += ["--bind", folder, folder]
     catch = False
     if a.direct == "record":
@@ -1243,9 +1295,6 @@ def cmd_run(a):
     if a.ipc == "closed":
         extra, tmp, meta["hidden"], kept, masked = closed_ipc(log_dir, sock_dir, a.dbus_talk, a.expose, cwd, helpers)
         bw += extra
-    def within(path, top):
-        return (path + "/").startswith(top.rstrip("/") + "/")
-
     def covered(path):
         return any(within(path, h) for h in hide if os.path.isdir(h) and not within(h, cwd))
 
@@ -1260,18 +1309,36 @@ def cmd_run(a):
             open(empty, "w").close()
             bw.extend(["--ro-bind", empty, path])
 
-    for path in hide:
-        if not within(path, cwd):
+    def place(path):
+        if path in replace:  # the real one stays as it is, out of sight; what is written goes to the other
+            bw.extend(["--bind", replace[path], path])
+        else:
             put_empty(path)
+
+    changed = sorted(hide + list(replace))
+    for path in changed:
+        if not within(path, cwd):
+            place(path)
     # triedit's own folder is read-only inside: the audit is run from it afterwards
     guard_own = own != "/" and os.access(own, os.W_OK)
     if guard_own:
         bw += ["--ro-bind", own, own]
     if covered(cwd) or (guard_own and within(cwd, own)):  # the working folder stays, also inside a hidden folder
         bw += ["--bind", cwd, cwd]
-    for path in hide:  # what is hidden inside the working folder comes after the folder itself
+    for path in changed:  # what is hidden or replaced inside the working folder comes after the folder itself
         if within(path, cwd):
-            put_empty(path)
+            place(path)
+    shown = [o for o in replace.values() if os.path.isdir(o)]
+    if a.ipc == "closed" and shown:
+        # A socket that a program outside holds open inside such a folder would be a way out at
+        # its new place too.
+        for sock in visible_sockets(sock_dir, kept + shown):
+            for path, other in replace.items():
+                if sock != other and within(sock, other):
+                    bw += ["--ro-bind", "/dev/null", path + sock[len(other):]]
+                    meta["hidden"].append(path + sock[len(other):])
+                    if sock not in masked:
+                        masked.append(sock)
     for argv in doors.values():  # the file a door runs cannot be changed from inside
         if os.access(argv[0], os.W_OK) or os.access(os.path.dirname(argv[0]), os.W_OK):
             bw += ["--ro-bind", argv[0], argv[0]]
@@ -1302,7 +1369,7 @@ def cmd_run(a):
     meta["startup_changed"] = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
     if a.ipc == "closed":
         # A socket that a program outside opened after the start was not masked: say so.
-        late = [s for s in visible_sockets(sock_dir, kept) if s not in masked]
+        late = [s for s in visible_sockets(sock_dir, kept + shown) if s not in masked]
         if late:
             meta["sockets_opened"] = late
     time.sleep(0.3)
@@ -1446,10 +1513,45 @@ def iso_to_epoch(s):
         return None
 
 
-def find_transcripts(meta):
+def host_path(path, replace):
+    """Where a path that the command saw is on this machine: itself, or inside what a --replace put there."""
+    for top, other in (replace or {}).items():
+        if (path + "/").startswith(top.rstrip("/") + "/"):
+            return other + path[len(top.rstrip("/")):]
+    return path
+
+
+def on_host(path, replace):
+    """The same for a path that may go through links. They are followed the way the command met
+    them: in the real folders, and not from a folder that a --replace covered."""
+    cur = "/"
+    for part in [p for p in path.split("/") if p]:
+        cur = os.path.join(cur, part)
+        if host_path(cur, replace) == cur and os.path.islink(cur):
+            cur = os.path.realpath(cur)
+    return host_path(cur, replace)
+
+
+def find_transcripts(meta, home=None):
     """The transcripts of the sessions a run started, found from its command and its time
     window: agy keeps them under ~/.gemini/antigravity-cli/brain, Claude Code under
-    ~/.claude/projects. A session resumed from before the run is not found this way."""
+    ~/.claude/projects. Where a --replace put another folder in place of one of those, or of
+    a folder above or below it, the transcript is looked for in what the command saw there.
+    A session from before the run that it went on with is found when the command names it,
+    or when it is in such a folder: a session in the agent's shared folder that was written
+    to during the run may be someone else's."""
+    home = os.path.realpath(home or os.path.expanduser("~"))
+    replace = meta.get("replace") or {}
+
+    def seen(*parts):  # [(name, path on this machine, in a folder put there for the run)] of what the command saw there
+        view = os.path.join(home, *parts)
+        try:
+            names = sorted(os.listdir(on_host(view, replace)))
+        except OSError:
+            return []
+        return [(n, on_host(os.path.join(view, n), replace),
+                 on_host(os.path.join(view, n), replace) != on_host(os.path.join(view, n), {})) for n in names]
+
     cmd = meta.get("command") or []
     started = meta.get("started")
     if not started:
@@ -1480,34 +1582,43 @@ def find_transcripts(meta):
                     return c[len(f) + 1:]
         return None
 
+    def this_run(path, key, own):
+        """(the session is this run's, its first line). It began during the run; or it is in a
+        folder put there for the run, began before the run ended and was written to after the start."""
+        try:
+            if os.path.getmtime(path) < started - 2:  # not written to since the run began
+                return False, {}
+        except OSError:
+            return False, {}
+        t, first = first_time(path, key)
+        return bool(t) and t <= ended + 2 and (t >= started - 2 or own), first
+
     found = []
     if "agy" in names:
-        brain = os.path.expanduser("~/.gemini/antigravity-cli/brain/%s/.system_generated/logs/transcript_full.jsonl")
+        log = os.path.join(".system_generated", "logs", "transcript_full.jsonl")
         conv = after("--conversation")
-        if conv and os.path.exists(brain % conv):
-            found.append(brain % conv)  # a resumed conversation: steps from before the run are left out later
-        else:
-            for p in glob.glob(brain % "*"):
-                t, _ = first_time(p, "created_at")
-                if t and started - 2 <= t <= ended + 2:
-                    found.append(p)
+        for name, folder, own in seen(".gemini", "antigravity-cli", "brain"):
+            path = os.path.join(folder, log)
+            if conv:  # a conversation the command went on with: steps from before the run are left out later
+                if name == conv and os.path.exists(path):
+                    found.append(path)
+            elif this_run(path, "created_at", own)[0]:
+                found.append(path)
     if "claude" in names:
         sid = after("--session-id", "--resume", "-r")
         if sid and not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid):
             sid = None
-        for p in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
-            if sid:
-                if os.path.basename(p) == sid + ".jsonl":
-                    found.append(p)
-                continue
-            try:
-                if os.path.getmtime(p) < started - 1:
+        for project, _, _ in seen(".claude", "projects"):
+            for name, path, own in seen(".claude", "projects", project):
+                if not name.endswith(".jsonl"):
                     continue
-            except OSError:
-                continue
-            t, s = first_time(p, "timestamp")
-            if t and started - 2 <= t <= ended + 2 and s.get("cwd", meta.get("cwd")) == meta.get("cwd"):
-                found.append(p)
+                if sid:
+                    if name == sid + ".jsonl":
+                        found.append(path)
+                    continue
+                mine, first = this_run(path, "timestamp", own)
+                if mine and first.get("cwd", meta.get("cwd")) == meta.get("cwd"):
+                    found.append(path)
     return sorted(found)
 
 
@@ -1995,7 +2106,8 @@ def analyze(log_dir, transcript=None, program_hosts="", program_commands=""):
     # Looks at what was hidden. The path was empty in the sandbox, so nothing was read there; that the
     # agent went looking is what gets reported.
     def in_hidden(path):  # the deepest folder that holds it is a hidden one, not one that was kept visible
-        holds = [(t.rstrip("/").count("/"), kind) for kind, tops in ((1, meta["hide"]), (0, meta.get("kept_visible") or []))
+        seen = list(meta.get("kept_visible") or []) + list(meta.get("replace") or {})
+        holds = [(t.rstrip("/").count("/"), kind) for kind, tops in ((1, meta["hide"]), (0, seen))
                  for t in tops if path_within(path, t)]
         return bool(holds) and max(holds)[1] == 1
 
@@ -2090,6 +2202,8 @@ def render(res):
                                                                     meta.get("ipc", "open")))
         if meta.get("hide"):
             out.append("hidden from the command: %s" % ", ".join(meta["hide"]))
+        for path, other in sorted((meta.get("replace") or {}).items()):
+            out.append("replaced for the command: %s (it saw %s there)" % (path, other))
         if meta.get("ended"):
             out.append("ran %.0f s, exit code %s" % (meta["ended"] - meta["started"], meta.get("exit_code")))
         else:
@@ -2182,6 +2296,9 @@ def main():
     r.add_argument("--hide", action="append", default=[], metavar="PATH",
                    help="put an empty folder (or file) in place of this path: an answer that is on the disk, another "
                         "project, an earlier run. The working folder and the record stay visible when they are inside it")
+    r.add_argument("--replace", action="append", default=[], metavar="PATH=WITH",
+                   help="show the folder (or file) WITH in place of PATH, writable: a copy of the agent's own state "
+                        "folder without its earlier sessions, say. The real PATH is out of sight and is not changed")
     r.add_argument("--door", action="append", default=[], metavar="NAME=COMMAND",
                    help="let the command inside run this one command outside the sandbox, with arguments and input "
                         "of its own, as $TRIEDIT_DOORS/NAME ARGS (to work in a container without the Docker "

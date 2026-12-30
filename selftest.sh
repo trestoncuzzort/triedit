@@ -250,6 +250,7 @@ check "--door: the exit code comes back"             7      "$("$D/out" code 7; 
 check "--door: a large output arrives whole"         3000000 "$("$D/out" big | wc -c)"
 check "--door: error output stays apart"             problem "$("$D/out" err 2>&1 >/dev/null)"
 check "--door: a command that stops reading its input is left to finish" done "$(head -c 3000000 /dev/zero | "$D/out" closein)"
+check "--door: works for a caller whose environment was cleared" '[a]' "$(env -i "$D/out" args a)"
 check "--door: one that was not opened"              125    "$(python3 "$2" door nosuch x 2>/dev/null; echo $?)"
 check "--door: the Docker socket is still hidden"    no     "$(test -e /run/docker.sock && echo yes || echo no)"
 "$D/out" slow & sleep 1; kill $!   # a use that is cut short
@@ -280,6 +281,54 @@ grep -q "record folder was moved" "$H/mv/err.txt" && grep -q record_moved "$H/mv
   || { echo "FAIL  a moved record folder went unnoticed: $(cat "$H/mv/err.txt")"; fail=1; }
 python3 "$T" run --hide "$H/nothing-here" --log "$H/log-bad" -- true 2>/dev/null; [ $? -ne 0 ] && [ ! -e "$H/log-bad/network.jsonl" ] \
   && echo "ok    --hide: a path that does not exist stops the run" || { echo "FAIL  --hide of a missing path was accepted"; fail=1; }
+# A folder put in place of another: an agent's own state folder without its earlier sessions, say.
+mkdir -p "$H/state/sessions" "$H/copy" "$H/project/priv" "$H/privcopy" "$H/deep/par/state" "$H/deepcopy" "$H/chain"
+python3 -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(60)' "$H/copy/live.sock" &
+listener=$!; sleep 0.3
+echo earlier > "$H/state/sessions/old.txt"; echo setting > "$H/state/settings"; echo setting > "$H/copy/settings"
+echo real > "$H/token"; echo stand-in > "$H/token-copy"; echo inner > "$H/privcopy/f"
+out="$(cd "$H/project/work" && python3 "$T" run --allow example.com --hide "$H/project" --replace "$H/state=$H/copy" \
+        --replace "$H/token=$H/token-copy" --replace "$H/project/priv=$H/privcopy" --replace "$H/deep/par/state=$H/deepcopy" \
+        --door box="$H/outside.sh" --log "$H/recs/log-rep" -- sh -c '
+          ls "$1/state" | grep -v live.sock | tr "\n" " "; cat "$1/token" "$1/project/priv/f" | tr "\n" " "
+          echo new > "$1/state/made"; echo more >> "$1/token"; ls "$1/project" | tr "\n" " "
+          (mv "$1/deep/par" "$1/deep/par2") 2>/dev/null && echo MOVED
+          python3 -c "import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])" "$1/state/live.sock" 2>/dev/null && echo CONNECTED
+          env -i sh "$2/examples/gba-eval/box" args from-box' sh "$H" "$(dirname "$T")" 2>/dev/null)"
+kill $listener 2>/dev/null
+[ "$out" = "settings stand-in inner priv work [from-box]" ] && [ "$(ls "$H/state" | tr '\n' ' ')" = "sessions settings " ] \
+  && [ "$(cat "$H/copy/made")" = new ] && [ "$(cat "$H/token")" = real ] && [ "$(tail -1 "$H/token-copy")" = more ] \
+  && echo "ok    --replace: the command sees and writes what was put there, also inside a hidden folder; the real path is untouched" \
+  && echo "ok    --replace: the folders above the real path cannot be moved, and a live socket in what was put there is masked" \
+  && echo "ok    the example's box finds its door when the environment was cleared" \
+  || { echo "FAIL  --replace: '$out', real folder: $(ls "$H/state" | tr '\n' ' '), real file: $(cat "$H/token")"; fail=1; }
+refused=0
+for spec in "$H/state=$H/recs" "$H/state=$(dirname "$T")" "$H/project=$H/copy" "$H/state=$H/token" "$H/recs=$H/copy" \
+            "$H/token=$H/outside.sh" "$H/state=$H/nothing-here" "$H/state"; do
+  ( cd "$H/project/work" && python3 "$T" run --replace "$spec" --door out="$H/outside.sh" --log "$H/recs/log-rep-bad" -- true ) 2>/dev/null \
+    || refused=$((refused + 1))
+done
+out="$(cd "$H/project/work" && python3 "$T" run --replace "$H/state=$H/copy" --hide "$H/state/sessions" --log "$H/recs/log-rep-bad" -- true 2>&1)" \
+  || refused=$((refused + 1))
+( cd "$H/project/work" && python3 "$T" run --replace "$H/state=$H/copy" --replace "$H/copy=$H/chain" --log "$H/recs/log-rep-bad" -- true ) 2>/dev/null \
+  || refused=$((refused + 1))
+( cd "$H/project/work" && python3 "$T" run --replace "$H/state=/run/user/$(id -u)" --log "$H/recs/log-rep-bad" -- true ) 2>/dev/null \
+  || refused=$((refused + 1))
+[ $refused -eq 11 ] && [ ! -e "$H/recs/log-rep-bad/network.jsonl" ] \
+  && echo "ok    --replace: refused when it would open the record, triedit, a door's file, a hidden path, another replaced path, the sockets' folders or the working folder" \
+  || { echo "FAIL  --replace: $refused of 11 unsafe uses were refused"; fail=1; }
+out="$(env -u TRIEDIT_DOORS sh "$(dirname "$T")/examples/gba-eval/box" x 2>&1; echo " $?")"
+case "$out" in *"no door is open here"*" 125") echo "ok    the example's box, outside a sandbox, finds no door" ;;
+  *) echo "FAIL  the example's box outside a sandbox: $out"; fail=1 ;; esac
+# A stand-in agent whose own folder was replaced: its transcript is looked for in what was put there.
+mkdir -p "$H/home/.gemini/antigravity-cli/brain" "$H/agy-state" "$H/bin"
+printf '#!/bin/sh\nexec python3 "%s/tests/fake_agy.py" "$@"\n' "$(dirname "$T")" > "$H/bin/agy"; chmod +x "$H/bin/agy"
+( cd "$H/project/work" && HOME="$H/home" PATH="$H/bin:$PATH" python3 "$T" run --allow example.com \
+    --replace "$H/home/.gemini/antigravity-cli=$H/agy-state" --log "$H/recs/log-agy" -- agy -p "write fizzbuzz" ) >/dev/null 2>&1
+out="$(HOME="$H/home" python3 "$T" audit --log "$H/recs/log-agy" | grep -c "^  $H/agy-state/brain/.*/transcript_full.jsonl")"
+[ "$out" = 1 ] && [ -z "$(ls "$H/home/.gemini/antigravity-cli/brain")" ] \
+  && echo "ok    --replace: an agent's transcript is found in the folder that was put in place of its own" \
+  || { echo "FAIL  --replace: the transcript in the replacing folder was not found ($out)"; fail=1; }
 python3 - "$T" "$H" <<'EOF' || fail=1
 import json, os, sys
 sys.path.insert(0, os.path.dirname(sys.argv[1]))
@@ -296,7 +345,7 @@ check("record: each use of a door, with what was sent and how it ended",
       [(u["argv"], u.get("exit")) for u in uses[:6]])
 check("record: what was typed into a door", "shout\n", uses[2].get("stdin_head"))
 check("record: the uses that were cut short are closed too", [(["slow"], True), (["stubborn"], True)],
-      [(u["argv"], u.get("exit", 0) != 0 or u.get("cut", False)) for u in uses[7:9]])
+      [(u["argv"], u.get("exit", 0) != 0 or u.get("cut", False)) for u in uses[8:10]])
 check("record: the command that stopped reading ended by itself", (["closein"], 0), (uses[6]["argv"], uses[6].get("exit")))
 check("record: who called, read from outside", (True, True),
       (" door out " in uses[0]["chain"][0], any("hide.sh" in c for c in uses[0]["chain"][1:])))
@@ -305,8 +354,11 @@ check("run: says what was hidden and which door was open",
       ([H + "/answers", H + "/one-file.txt", H + "/project", H + "/project/work/inner", H + "/project/work/inner-file.txt"], ["out"]),
       (res["meta"].get("hide"), sorted(res["meta"].get("doors", {}))))
 text = triedit.render(res)
-check("audit: lists the door and what was hidden", (True, True), ("DOORS" in text and "x9" in text, "hidden from the command" in text))
+check("audit: lists the door and what was hidden", (True, True), ("DOORS" in text and "x10" in text, "hidden from the command" in text))
 check("record: no socket or helper file is left in it", ["network.jsonl", "run.json"], sorted(os.listdir(H + "/recs/log")))
+res = triedit.analyze(H + "/recs/log-rep", "none")
+check("run and audit: say what was put in place of what", (4, True),
+      (len(res["meta"].get("replace", {})), "replaced for the command: %s/state (it saw %s/copy there)" % (H, H) in triedit.render(res)))
 sys.exit(bad)
 EOF
 rm -rf "$H"

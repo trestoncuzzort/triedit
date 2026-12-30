@@ -496,4 +496,108 @@ ok([triedit.input_is_script("docker exec -i c", a) for a in (["sh"], ["bash", "-
                                                               ["bash", "run.sh"], ["tee", "f"], [])]
    == [True, True, False, False, False, False, False] and triedit.input_is_script("/bin/sh", []), "doors: when input is a script")
 
+# ---- a folder that was put in place of another for the run (--replace)
+rep = {"hide": ["/home/u/src"], "cwd": "/home/u/proj",
+       "replace": {"/home/u/src/tool/state": "/home/u/elsewhere/state", "/home/u/.agent": "/home/u/src/copies/agent"}}
+for n, (command, found) in enumerate([
+        ("cat /home/u/src/tool/state/notes", False), ("ls /home/u/src/tool", True), ("cat ~/.agent/settings.json", False),
+        ("ls /home/u/src/copies/agent", True), ("ls /home/u/elsewhere/state", False)]):
+    res = case([], plain[:1] + shell(20, "s%d" % n, command), meta=rep)
+    ok((kinds(res) == ["hidden"]) == found, "replace: `%s` %s a look at a hidden path: %s" % (command, "is" if found else "is not", kinds(res)))
+ok("replaced for the command: /home/u/.agent (it saw /home/u/src/copies/agent there)" in triedit.render(res),
+   "replace: the report says what was put in place of what")
+ok([triedit.host_path(x, rep["replace"]) for x in ("/home/u/.agent/brain/x", "/home/u/.agent", "/home/u/.agentx/y", "/etc/hosts")]
+   == ["/home/u/src/copies/agent/brain/x", "/home/u/src/copies/agent", "/home/u/.agentx/y", "/etc/hosts"]
+   and triedit.host_path("/a/b", None) == "/a/b", "replace: where a path the command saw is on the machine")
+
+# ---- finding the run's own transcripts, also in a folder that was put there for the run
+home = os.path.realpath(tempfile.mkdtemp(prefix="triedit-home-"))
+
+
+def agy_log(state, conv, created, written=None):
+    path = os.path.join(state, "brain", conv, ".system_generated", "logs", "transcript_full.jsonl")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w") as f:
+        f.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": utc(T0 + created)}) + "\n")
+    os.utime(path, (T0 + (created if written is None else written),) * 2)
+    return path
+
+
+def cc_log(projects, name, started, cwd="/work"):
+    path = os.path.join(projects, "-work", name + ".jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(json.dumps({"type": "user", "timestamp": utc(T0 + started), "cwd": cwd}) + "\n")
+    os.utime(path, (T0 + started + 5,) * 2)
+    return path
+
+
+run = {"started": T0, "ended": T0 + 300, "command": ["agy"], "cwd": "/work"}
+shared = os.path.join(home, ".gemini", "antigravity-cli")
+in_run, before = agy_log(shared, "c-new", 5), agy_log(shared, "c-before", -500, written=100)
+ok(triedit.find_transcripts(run, home) == [in_run],
+   "transcripts: in the agent's shared folder, only a conversation that began during the run is this run's")
+ok(triedit.find_transcripts(dict(run, command=["agy", "--conversation", "c-before"]), home) == [before],
+   "transcripts: a conversation the command names is taken")
+copy = os.path.join(home, "state copy [1]")
+new, went_on = agy_log(copy, "c-new", 9), agy_log(copy, "c-earlier", -900, written=50)
+agy_log(copy, "c-untouched", -900, written=-800)
+agy_log(copy, "c-later", 5000)
+ok(triedit.find_transcripts(dict(run, replace={shared: copy}), home) == sorted([new, went_on]),
+   "transcripts: in a folder put there for the run, a conversation that the run went on with counts too, "
+   "one it did not touch and one from a later run do not")
+upper = os.path.join(home, "upper")
+moved = agy_log(os.path.join(upper, "antigravity-cli"), "c-up", 7)
+ok(triedit.find_transcripts(dict(run, replace={os.path.join(home, ".gemini"): upper}), home) == [moved],
+   "transcripts: found when a folder above the agent's own was the one replaced")
+cc = dict(run, command=["claude", "-p", "x"])
+mine = cc_log(os.path.join(home, ".claude", "projects"), "a", 3)
+cc_log(os.path.join(home, ".claude", "projects"), "elsewhere", 3, cwd="/other")
+ok(triedit.find_transcripts(cc, home) == [mine], "transcripts: a Claude Code session that began during the run, in its folder")
+theirs = cc_log(os.path.join(home, "projects for the run"), "b", 4)
+ok(triedit.find_transcripts(dict(cc, replace={os.path.join(home, ".claude", "projects"): os.path.join(home, "projects for the run")}), home)
+   == [theirs], "transcripts: a Claude Code session whose projects folder was put there for the run")
+
+# ---- transcripts: the cases a review of the first version found
+
+
+def session(path, started, written=None, cwd="/work"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(json.dumps({"type": "user", "timestamp": utc(T0 + started), "cwd": cwd}) + "\n")
+    os.utime(path, (T0 + (started + 5 if written is None else written),) * 2)
+    return path
+
+
+h2 = os.path.realpath(tempfile.mkdtemp(prefix="triedit-home-"))
+below, put = os.path.join(h2, ".claude", "projects", "-work"), os.path.join(h2, "copy")
+session(os.path.join(below, "outside.jsonl"), 4)  # a session someone began outside during the run, in the real folder
+mine = session(os.path.join(put, "mine.jsonl"), 3)
+ok(triedit.find_transcripts(dict(cc, replace={below: put}), h2) == [mine],
+   "transcripts: with one project's folder replaced, the run's session is found there and the real folder's is not taken")
+h3 = os.path.realpath(tempfile.mkdtemp(prefix="triedit-home-"))
+os.makedirs(os.path.join(h3, ".claude"))
+os.makedirs(os.path.join(h3, "sync", "projects"))
+os.symlink(os.path.join(h3, "sync", "projects"), os.path.join(h3, ".claude", "projects"))
+session(os.path.join(h3, "sync", "projects", "-work", "outside.jsonl"), 4)
+mine = session(os.path.join(h3, "copy", "projects", "-work", "mine.jsonl"), 3)
+ok(triedit.find_transcripts(dict(cc, replace={os.path.join(h3, ".claude"): os.path.join(h3, "copy")}), h3) == [mine],
+   "transcripts: a link in the real folder is not followed out of the folder that replaced it")
+h4 = os.path.realpath(tempfile.mkdtemp(prefix="triedit-home-"))
+os.makedirs(os.path.join(h4, "dot", "claude"))
+os.symlink(os.path.join(h4, "dot", "claude"), os.path.join(h4, ".claude"))
+mine = session(os.path.join(h4, "copy", "projects", "-work", "mine.jsonl"), 3)
+ok(triedit.find_transcripts(dict(cc, replace={os.path.join(h4, "dot", "claude"): os.path.join(h4, "copy")}), h4) == [mine],
+   "transcripts: found when the agent's folder is itself a link to the folder that was replaced")
+h5 = os.path.realpath(tempfile.mkdtemp(prefix="triedit-home-"))
+earlier = session(os.path.join(h5, "copy", "projects", "-work", "earlier.jsonl"), -900, written=50)
+session(os.path.join(h5, "copy", "projects", "-work", "untouched.jsonl"), -900, written=-800)
+session(os.path.join(h5, ".claude", "projects", "-work", "shared-earlier.jsonl"), -900, written=50)
+went = dict(cc, command=["claude", "--continue", "-p", "x"])
+ok(triedit.find_transcripts(dict(went, replace={os.path.join(h5, ".claude"): os.path.join(h5, "copy")}), h5) == [earlier]
+   and triedit.find_transcripts(went, h5) == [],
+   "transcripts: a Claude Code session that the run went on with counts in a folder put there for the run, and only there")
+ok(triedit.on_host(os.path.join(h3, ".claude", "projects", "x"), {}) == os.path.join(h3, "sync", "projects", "x")
+   and triedit.on_host("/nonexistent/a/b", {"/nonexistent/a": "/w"}) == "/w/b", "replace: links are followed in the real folders only")
+
 print("ok: %d checks" % checks)

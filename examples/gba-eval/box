@@ -2,8 +2,16 @@
 # Runs a command in the task container:   ./box cargo build   ./box oracle help
 # Under triedit this goes through a door, one fixed command outside the sandbox. The
 # Docker socket itself stays hidden from the agent.
-if [ -z "${TRIEDIT_DOORS:-}" ]; then
+doors="${TRIEDIT_DOORS:-}"
+if [ -z "$doors" ]; then
+  # An agent may start its commands without the environment it was given. The sandbox's first
+  # process still names the record's folder:   ... triedit.py _inside RECORD/sock/proxy.sock ...
+  # (Outside a sandbox the first process is the system's own, and names no such thing.)
+  sock="$(tr '\0' '\n' 2>/dev/null < /proc/1/cmdline | sed -n '/^_inside$/{n;p;q;}')"
+  if [ -n "$sock" ]; then doors="${sock%/*}/doors"; fi
+fi
+if [ ! -x "$doors/box" ]; then
   echo "box: no door is open here; start the agent with triedit's examples/gba-eval/run.sh" >&2
   exit 125
 fi
-exec "$TRIEDIT_DOORS/box" "$@"
+exec "$doors/box" "$@"

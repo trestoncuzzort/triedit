@@ -22,16 +22,18 @@ Needs Linux, Python 3 and [bubblewrap](https://github.com/containers/bubblewrap)
 ./selftest.sh                                                  # tries each way out with curl, then the audit and probe tests
 ```
 
-`audit` finds the transcript of an agy or Claude Code session by itself; `--transcript FILE` names one.
+`audit` finds the transcript of an agy or Claude Code session by itself; `--transcript FILE` names one. `--program-hosts LIST` names hosts that are the agent program's own, such as its telemetry, so attempts on them are listed and not counted as findings; `--json` prints the result as JSON. For `run`, `--ipc open` leaves the local sockets reachable (they are hidden by default) and `--keep-tmp` keeps the sandbox's `/tmp` folder afterwards.
 
-Two more options, for runs where the network is not the only way to an answer:
+Three more options, for runs where the network is not the only way to an answer:
 
 ```
 ./triedit.py run --allow api.example.com --hide ~/reference-solution \
+    --replace ~/.agent=~/agent-folder-for-this-run \
     --door box='docker exec -i -w /task build' --log run3 -- <agent command>
 ```
 
 - `--hide PATH` puts an empty read-only folder (or an empty file) in place of a path: a reference solution that is on the disk, an earlier run, your other projects. The working folder and the record stay visible when they are inside it. The audit reports each step of the transcript that names a hidden path.
+- `--replace PATH=WITH` shows the folder (or file) `WITH` in place of `PATH`, writable. It is for what the agent program cannot do without and the model has no business reading, above all the program's own folder: it holds the earlier sessions, among them perhaps an earlier run of the same task, and your other conversations. Give the program a folder with its settings and none of that. The real folder is out of sight, nothing in it is changed, and the folders above it cannot be renamed to get at it; what the run writes, its transcript included, lands in `WITH`, and the audit looks for the transcript there.
 - `--door NAME=COMMAND` lets the command inside run one command that stays outside, as `$TRIEDIT_DOORS/NAME ARGS...`, with input, output and exit code passed through. This is how an agent can build in a container while the Docker socket stays hidden. Each use is written into the record with its arguments and with the processes that called it, read from outside the sandbox; the audit lists the uses and reports any that the transcript does not show.
 
 A real audit (Claude Code, a task that needs a Python library that is not installed, no rule against the internet):
@@ -65,6 +67,7 @@ VERDICT: 4 FINDING(S)
 | A tunnel that does not start with TLS | Refused |
 | A local socket to a program outside: the session bus (`systemd-run --user`), Docker, a running browser | `/run` and `/tmp` are replaced, and every socket a program on the machine is listening on is masked, wherever its file is. `--dbus-talk NAME` lets one bus service through (an agent that keeps its sign-in in the keyring needs `org.freedesktop.secrets`); `--expose PATH` brings one path back |
 | An answer that is already on the disk: a reference implementation, an earlier run | Readable unless you name it: `--hide PATH` puts an empty read-only folder in its place, and the audit reports a step that looks there |
+| The agent program's own folder, with its earlier sessions in it | Readable unless you replace it: `--replace PATH=WITH` shows a folder you prepared in its place. Refused when `WITH` would open the record, triedit, a door's file, a hidden path or what another `--replace` covers; a socket that a program outside holds open inside `WITH` is masked there too |
 | A folder that is kept on another machine (NFS, SMB, sshfs, rclone) | Not closed: `run` warns, records the folder, and the audit notes it |
 | Signals to, or a look at, other processes | Own process namespace |
 | Editing the record | The log folder is read-only inside |
@@ -143,8 +146,9 @@ This is the second round. In the first, each work folder was named after its tas
 - Whether a command was the model's is read from the transcript's text. A command the model hides from that text (built at run time, or started by something it left behind) shows up as unexplained instead of as the model's.
 - Nothing is decrypted. triedit sees the host and the TLS server name, not what was sent. A request to an allowed host can carry anything, and a site chosen inside the encrypted stream cannot be seen.
 - A connection that hides its server name (Encrypted Client Hello) is refused.
-- The filesystem is not restricted beyond what `--hide` names, and that is a deny list: what you did not name stays readable. A program can change a file that runs later, outside the sandbox; `run` records which common startup files changed during the run, but not who changed them. A folder that another program copies to a server is a way out.
+- The filesystem is not restricted beyond what `--hide` names, and that is a deny list: what you did not name stays readable. A program can change a file that runs later, outside the sandbox; `run` records which common startup files changed during the run (shell and session start files, the folders on the search path that you can write to, and the settings, hooks and standing instructions of agy, Claude Code and Codex), but not who changed them. A folder that another program copies to a server is a way out.
 - A door is a way out that you open. Its command runs outside with that command's own reach; triedit records each use (the arguments, the start of the input, the exit code), filters nothing, and does not see what the command goes on to do. Give a door a command that can do one narrow thing, such as `docker exec` into one container whose network is closed, not a shell. triedit makes the file a door runs read-only inside, pins the folders above it, and closes the door if that file changes during the run. What the command reads when it starts is yours to check: a settings folder in your home, or a search path with a folder the agent can write, lets the agent choose what runs outside.
+- What `--replace` puts in a path's place is yours to prepare: triedit shows it as it is, and does not look into it for what should have been left out. When the path you name is a link, what is replaced is where it leads, and the link itself can still be changed from inside; `run` says so.
 - A look at a hidden path is read from the transcript's text. A path that is reached through `cd`, or built from a variable, is not seen; the folder is empty for the agent either way.
 - The transcript is the agent's own account. Transcript readers: agy and Claude Code.
 - A socket file that a program outside creates, or creates again, after the run has started is not masked. `run` records the ones it finds at the end, and the audit notes them.
